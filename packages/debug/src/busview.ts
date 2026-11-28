@@ -407,6 +407,7 @@ export class BusView {
         lines.push(`${s.players} entities held (copies) · ${s.viewers} players watching`);
         lines.push(`${s.queries.toFixed(1)} questions/s answered · ${s.views.toFixed(1)} views/s · ${s.areas.toFixed(1)} area actions/s`);
       }
+      if (s.saved) lines.push(`${s.saved.toFixed(1)} entities saved/s`);
       if (s.resent || s.lost) lines.push(`sure deliveries: ${(s.resent ?? 0).toFixed(1)}/s sent again, ${(s.lost ?? 0).toFixed(1)}/s given up`);
     } else if (best === NATS) {
       lines.push('no monitoring data');

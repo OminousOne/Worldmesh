@@ -14,3 +14,4 @@ serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 worldmesh-core = { path = "../worldmesh-core", version = "0.1.0" }
+worldmesh-store = { path = "../worldmesh-store", version = "0.1.0" }

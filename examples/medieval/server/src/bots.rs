@@ -111,7 +111,9 @@ impl Plugin for Bots {
             })
             .system_for::<Brain>(Stage::First, move |me| think(&think_map, me))
             .system_for::<Brain>(Stage::Last, ask)
-            .kind("bot", Bundle::new().with(Brain::default()));
+            .kind("bot", Bundle::new().with(Brain::default()))
+            // With a store (--store), bots survive a restart: health, position, mode and all.
+            .saved("bot");
     }
 }
 

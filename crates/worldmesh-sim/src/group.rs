@@ -13,7 +13,10 @@
 //! 3. reports its entities (and their questions, and events) to the Spatial Layer Cells whose
 //!    areas they stand in, hands off what it was told to, and publishes its envelopes: new
 //!    ones, copies of sure ones nobody confirmed yet, and its confirmations of what it got
-//!    (see [`worldmesh_core::reliable`]).
+//!    (see [`worldmesh_core::reliable`]);
+//! 4. with a store, saves its entities of saved kinds that changed: each is checked once per
+//!    save period (spread over the ticks), new ones and removals right away (see
+//!    [`worldmesh_store`]).
 //!
 //! One process (a "group host") runs any number of groups.
 
@@ -43,6 +46,7 @@ use worldmesh_core::subjects::{
     DEBUG_REPORTS, GROUP_COMMANDS, HEARTBEATS, HOST_COMMANDS, SPAWNS, STATS,
 };
 use worldmesh_core::{bus, stats, time};
+use worldmesh_store::{Change, SavedEntity, Saver, Store};
 
 /// How long the old group keeps forwarding envelopes for an entity it handed off.
 const FORWARD_FOR_MS: u64 = 1000;
@@ -70,6 +74,8 @@ pub struct Counters {
     /// Sure envelopes (actions, handoffs) sent again, and given up on.
     pub resent: u64,
     pub lost: u64,
+    /// Entities saved (and removals written).
+    pub saved: u64,
     pub queries: u64,
     /// Time spent ticking: total and worst (microseconds), and how many ticks.
     pub tick_us_sum: u64,
@@ -121,6 +127,12 @@ pub struct GroupWorld {
     handoffs_seen: Handled<(EntityId, GroupId, u64)>,
     /// Confirmations to send after the tick, to each process that sent us something sure.
     acks: BTreeMap<AckTo, Acks>,
+    /// With a store: check each saved entity once every this many ticks (None: not saving).
+    save_every: Option<u64>,
+    /// Changes to write to the store.
+    saves: Vec<Change>,
+    /// Saved entities the orchestrator asked us to bring back, to read from the store.
+    loads: Vec<EntityId>,
     /// The game's events this tick, and where.
     events: Vec<EventAt>,
     /// Entities the game spawned this tick, for the orchestrator to place.
@@ -154,11 +166,20 @@ impl GroupWorld {
             handing_off: Unconfirmed::default(),
             handoffs_seen: Handled::default(),
             acks: BTreeMap::new(),
+            save_every: None,
+            saves: Vec::new(),
+            loads: Vec::new(),
             events: Vec::new(),
             spawns: Vec::new(),
             bus_log: Vec::new(),
             counters: Counters::default(),
         }
+    }
+
+    /// Save entities of saved kinds: check each once every `every_ticks` ticks (None: don't
+    /// save). Changes are collected for [`GroupWorld::take_saves`].
+    pub fn set_saving(&mut self, every_ticks: Option<u64>) {
+        self.save_every = every_ticks.map(|t| t.max(1));
     }
 
     pub fn set_assignment(&mut self, assignment: &Assignment) {
@@ -266,6 +287,79 @@ impl GroupWorld {
                 self.senses.remove(&id);
                 self.releases.retain(|(r, _)| *r != id);
                 self.left.insert(id);
+            }
+            GroupCommandKind::Load { ids } => self.loads.extend(ids),
+        }
+    }
+
+    /// Saved entities to read from the store (the orchestrator asked us to bring them back),
+    /// for [`GroupWorld::restore`].
+    pub fn take_loads(&mut self) -> Vec<EntityId> {
+        std::mem::take(&mut self.loads)
+    }
+
+    /// Bring saved entities back, as of tick `tick` (they're simulated from the next one).
+    /// Ones already here are skipped. Returns how many came back.
+    pub fn restore(&mut self, saved: Vec<SavedEntity>, tick: u64) -> usize {
+        let mut n = 0;
+        for s in saved {
+            if self.entities.contains_key(&s.id) {
+                continue;
+            }
+            let entity = match self.rules.from_saved(&s) {
+                Ok(entity) => entity,
+                Err(why) => {
+                    warn!(id = s.id, why, "a saved entity couldn't be brought back");
+                    continue;
+                }
+            };
+            let meta = Meta {
+                last_tick: tick,
+                // Above any number it used before it was saved, so receivers that still
+                // remember its old envelopes never mistake a new one for a copy.
+                seq: time::world_ms() << 20,
+                saved: content_hash(&entity),
+                ..Meta::default()
+            };
+            self.entities.insert(s.id, Record { entity, meta });
+            n += 1;
+        }
+        n
+    }
+
+    /// Changes to write to the store: (saved entity, or removal).
+    pub fn take_saves(&mut self) -> Vec<Change> {
+        std::mem::take(&mut self.saves)
+    }
+
+    /// Queue a save for each entity of a saved kind that's due a check and changed since it
+    /// was last saved. Players aren't saved.
+    fn check_saves(&mut self, tick: u64) {
+        let Some(every) = self.save_every else {
+            return;
+        };
+        if !self.rules.saves_anything() {
+            return;
+        }
+        let rules = self.rules.clone();
+        for (&id, r) in self.entities.iter_mut() {
+            if r.entity.player || !rules.kind_saved(r.entity.kind) {
+                continue;
+            }
+            // Never saved: now. Otherwise once a period, each entity on its own tick.
+            let due = r.meta.saved == 0
+                || worldmesh_core::codec::splitmix64(u64::from(id)) % every == tick % every;
+            if !due {
+                continue;
+            }
+            let hash = content_hash(&r.entity);
+            if hash == r.meta.saved {
+                continue;
+            }
+            if let Some(saved) = rules.to_saved(&r.entity, tick) {
+                self.saves.push(Change::Save(saved));
+                r.meta.saved = hash;
+                self.counters.saved += 1;
             }
         }
     }
@@ -420,6 +514,7 @@ impl GroupWorld {
         self.deliver_envelopes(tick);
         self.tick_entities(tick);
         self.resend(tick);
+        self.check_saves(tick);
         // Keep forwarding for a handed-off entity until its new group confirms it, and a
         // while after.
         let (handing_off, forward_for) = (&self.handing_off, time::ticks_in(FORWARD_FOR_MS));
@@ -496,6 +591,11 @@ impl GroupWorld {
             self.schedule.remove(&id);
             self.senses.remove(&id);
             self.releases.retain(|(r, _)| *r != id);
+            // Saved before: mark it removed, so it doesn't come back.
+            if self.save_every.is_some() && record.meta.saved != 0 {
+                self.saves.push(Change::Remove { id, tick });
+                self.counters.saved += 1;
+            }
         } else {
             self.entities.insert(id, record);
         }
@@ -950,6 +1050,7 @@ impl GroupWorld {
             handoffs: per_sec(c.handoffs),
             resent: per_sec(c.resent),
             lost: per_sec(c.lost),
+            saved: per_sec(c.saved),
             queries: per_sec(c.queries),
             ..ProcessStats::default()
         }
@@ -963,6 +1064,22 @@ fn distance(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
 // ---- Fake lag (debug) ----
 
 /// Something a group received, held back while it has fake lag.
+/// A hash of what saving an entity would write (position and components), never 0.
+fn content_hash(e: &Entity) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    e.x.to_bits().hash(&mut h);
+    e.y.to_bits().hash(&mut h);
+    let mut parts: Vec<(&str, Vec<u8>)> = e
+        .components
+        .iter()
+        .map(|c| (c.type_name(), c.encode().unwrap_or_default()))
+        .collect();
+    parts.sort();
+    parts.hash(&mut h);
+    h.finish().max(1)
+}
+
 enum Inbound {
     Envelope(Envelope),
     Acks(Acks),
@@ -1016,6 +1133,22 @@ struct Runner {
     delayed: UnboundedSender<(Instant, String, Vec<u8>)>,
     /// When the last delayed message is due (later messages never overtake it).
     last_due: Instant,
+    /// The world's store and the process's writer, if it saves.
+    saving: Option<(Arc<dyn Store>, Saver)>,
+    /// Saved entities read back from the store, to restore.
+    loaded: (
+        tokio::sync::mpsc::UnboundedSender<Vec<SavedEntity>>,
+        UnboundedReceiver<Vec<SavedEntity>>,
+    ),
+}
+
+/// How a group process saves: to which store, through which writer, and how often each entity
+/// is checked for changes.
+#[derive(Clone)]
+pub struct Saving {
+    pub store: Arc<dyn Store>,
+    pub saver: Saver,
+    pub every: Duration,
 }
 
 impl Runner {
@@ -1024,8 +1157,10 @@ impl Runner {
         id: GroupId,
         rules: Arc<Rules>,
         assignment: Option<&Assignment>,
+        saving: Option<&Saving>,
     ) -> Result<Self> {
         let mut world = GroupWorld::new(id, rules);
+        world.set_saving(saving.map(|s| time::ticks_in(s.every.as_millis() as u64)));
         let mut lag = Duration::ZERO;
         if let Some(a) = assignment {
             world.set_assignment(a);
@@ -1058,6 +1193,8 @@ impl Runner {
             received: LagQueue::default(),
             delayed,
             last_due: Instant::now(),
+            saving: saving.map(|s| (s.store.clone(), s.saver.clone())),
+            loaded: tokio::sync::mpsc::unbounded_channel(),
         })
     }
 
@@ -1072,6 +1209,39 @@ impl Runner {
         } else {
             self.world.command(cmd);
         }
+    }
+
+    /// Restore saved entities read since the last tick, and start reading the ones the
+    /// orchestrator just asked for.
+    fn load(&mut self, tick: u64) {
+        while let Ok(saved) = self.loaded.1.try_recv() {
+            let n = self.world.restore(saved, tick.saturating_sub(1));
+            info!(
+                group = format!("{:04x}", self.world.group_id),
+                n, "saved entities brought back"
+            );
+        }
+        let ids = self.world.take_loads();
+        if ids.is_empty() {
+            return;
+        }
+        let Some((store, _)) = &self.saving else {
+            warn!(
+                n = ids.len(),
+                "asked to bring back saved entities, but this process has no store (--store)"
+            );
+            return;
+        };
+        let (store, tx) = (store.clone(), self.loaded.0.clone());
+        tokio::spawn(async move {
+            match store.read(ids).await {
+                Ok(saved) => {
+                    let _ = tx.send(saved);
+                }
+                // The orchestrator asks again for any it doesn't see come back.
+                Err(err) => warn!(err = format!("{err:#}"), "reading saved entities failed"),
+            }
+        });
     }
 
     /// Send now, or after the fake lag.
@@ -1131,8 +1301,12 @@ impl Runner {
                 Inbound::Command(cmd) => self.world.command(cmd),
             }
         }
+        self.load(tick);
 
         self.world.step(tick);
+        if let Some((_, saver)) = &self.saving {
+            saver.queue(self.world.take_saves());
+        }
 
         // Reports first: an entity handed off this tick is still in this tick's report, and its
         // new group reports it from the next tick, so it never vanishes in between.
@@ -1205,6 +1379,7 @@ pub async fn run(
     nats: async_nats::Client,
     rules: Arc<Rules>,
     first_group: Option<GroupId>,
+    saving: Option<Saving>,
 ) -> Result<()> {
     let host_id = random_process_id(false);
     let first = first_group
@@ -1214,7 +1389,7 @@ pub async fn run(
     let mut runners: BTreeMap<GroupId, Runner> = BTreeMap::new();
     runners.insert(
         first,
-        Runner::start(&nats, first, rules.clone(), None).await?,
+        Runner::start(&nats, first, rules.clone(), None, saving.as_ref()).await?,
     );
 
     let mut assignments = bus::subscribe::<Assignment>(&nats, ASSIGNMENTS).await?;
@@ -1264,7 +1439,14 @@ pub async fn run(
             for id in cmd.start {
                 if let std::collections::btree_map::Entry::Vacant(slot) = runners.entry(id) {
                     slot.insert(
-                        Runner::start(&nats, id, rules.clone(), assignment.as_ref()).await?,
+                        Runner::start(
+                            &nats,
+                            id,
+                            rules.clone(),
+                            assignment.as_ref(),
+                            saving.as_ref(),
+                        )
+                        .await?,
                     );
                 }
             }

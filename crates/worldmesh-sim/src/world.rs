@@ -14,7 +14,7 @@
 //! the roles share.
 
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -22,6 +22,7 @@ use serde_json::Value;
 use worldmesh_core::codec;
 use worldmesh_core::config::WorldConfig;
 use worldmesh_core::protocol::{EntityId, Part, Schema};
+use worldmesh_store::SavedEntity;
 
 use crate::component::{decode_component, AnyComponent, Bundle, Component, Message, Wire};
 use crate::entity::{Entity, Spawn};
@@ -88,6 +89,8 @@ pub struct MessageInfo {
 pub struct KindInfo {
     pub name: String,
     pub(crate) defaults: Bundle,
+    /// Saved to the world's store (see [`World::saved`]).
+    pub saved: bool,
 }
 
 struct SystemInfo {
@@ -311,6 +314,24 @@ impl World {
             None => self.kinds.push(KindInfo {
                 name: name.to_string(),
                 defaults,
+                saved: false,
+            }),
+        }
+        self
+    }
+
+    /// Save entities of this kind: when the world runs with a store (`--store`), each one's
+    /// components and position are written as they change, and it comes back when the world
+    /// restarts. Players' entities aren't saved (yet), whatever their kind.
+    ///
+    /// The kind may be registered with [`World::kind`] before or after.
+    pub fn saved(&mut self, name: &str) -> &mut Self {
+        match self.kinds.iter_mut().find(|k| k.name == name) {
+            Some(kind) => kind.saved = true,
+            None => self.kinds.push(KindInfo {
+                name: name.to_string(),
+                defaults: Bundle::new(),
+                saved: true,
             }),
         }
         self
@@ -359,6 +380,11 @@ impl World {
             .enumerate()
             .map(|(i, m)| (m.name, i as u16))
             .collect();
+        let component_names = components
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.name, i as u16))
+            .collect();
         let kind_ids = kinds
             .iter()
             .enumerate()
@@ -372,6 +398,7 @@ impl World {
             config,
             components,
             component_ids,
+            component_names,
             messages,
             message_ids,
             message_names,
@@ -390,6 +417,7 @@ pub struct Rules {
     pub config: WorldConfig,
     components: Vec<ComponentInfo>,
     component_ids: HashMap<TypeId, u16>,
+    component_names: HashMap<&'static str, u16>,
     messages: Vec<MessageInfo>,
     message_ids: HashMap<TypeId, u16>,
     message_names: HashMap<&'static str, u16>,
@@ -441,6 +469,66 @@ impl Rules {
 
     pub fn kind_name(&self, id: u16) -> &str {
         self.kinds.get(usize::from(id)).map_or("?", |k| &k.name)
+    }
+
+    /// Whether entities of this kind are saved ([`World::saved`]).
+    pub fn kind_saved(&self, id: u16) -> bool {
+        self.kinds.get(usize::from(id)).is_some_and(|k| k.saved)
+    }
+
+    /// Whether any kind is saved.
+    pub fn saves_anything(&self) -> bool {
+        self.kinds.iter().any(|k| k.saved)
+    }
+
+    /// An entity as stored: every component by name, as JSON. None if one can't be encoded.
+    pub fn to_saved(&self, e: &Entity, tick: u64) -> Option<SavedEntity> {
+        let mut components = BTreeMap::new();
+        for c in &e.components {
+            components.insert(
+                c.type_name().to_string(),
+                codec::bytes_to_json(&c.encode()?),
+            );
+        }
+        Some(SavedEntity {
+            id: e.id,
+            kind: self.kind_name(e.kind).to_string(),
+            x: e.x,
+            y: e.y,
+            tick,
+            components,
+        })
+    }
+
+    /// An entity back from the store. Components the game no longer has, or that no longer
+    /// read as their type, are left out (with a warning); components its kind has by default
+    /// but it doesn't (added to the kind since it was saved) come from the defaults. Err if
+    /// its kind no longer exists.
+    pub fn from_saved(&self, saved: &SavedEntity) -> Result<Entity, String> {
+        let kind = self
+            .kind_id(&saved.kind)
+            .ok_or_else(|| format!("its kind {:?} isn't registered", saved.kind))?;
+        let mut entity = Entity::new(saved.id, saved.x, saved.y, false, kind);
+        for (name, value) in &saved.components {
+            let decoded = self.component_names.get(name.as_str()).and_then(|&id| {
+                let bytes = codec::json_to_bytes(value)?;
+                self.decode_component(id, &bytes)
+            });
+            match decoded {
+                Some(c) => entity.put(c),
+                None => tracing::warn!(
+                    id = saved.id,
+                    component = %name,
+                    "a saved component isn't registered or doesn't read as its type: left out"
+                ),
+            }
+        }
+        for c in &self.kinds[usize::from(kind)].defaults.items {
+            if !entity.has_type(c.as_any().type_id()) {
+                entity.put(c.clone_box());
+            }
+        }
+        Ok(entity)
     }
 
     /// Decode a component (by id) from the bus.

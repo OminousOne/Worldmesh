@@ -5,9 +5,9 @@ description: The processes of a Worldmesh world, what each one owns, and what ha
 
 import TickSteps from '../../../components/diagrams/TickSteps.astro';
 
-A Worldmesh world is a set of processes that talk over [NATS](https://nats.io). They all run your game's binary, each in one of four roles.
+A Worldmesh world is a set of processes that talk over [NATS](https://nats.io). They all run your game's binary, each in one of four roles. A world that [saves](/Worldmesh/concepts/saving/) entities also has a Postgres store.
 
-![Players connect to any of several gateways. Gateways, Server Entity Groups, Spatial Layer Cells and the orchestrator all talk over the NATS bus.](../../../assets/architecture.svg)
+![Players connect to any of several gateways. Gateways, Server Entity Groups, Spatial Layer Cells and the orchestrator all talk over the NATS bus. Groups save to a Postgres store and load their share from it; the orchestrator lists what's saved when the world starts.](../../../assets/architecture.svg)
 
 ## Server Entity Groups
 
@@ -20,7 +20,7 @@ Every tick, a group:
 3. reports its entities to the cells whose areas they stand in: kind, visible components, events, and any spatial queries,
 4. sends what its entities did: actions, events, spawns, and entities it was told to hand off.
 
-A group process runs as many groups as the orchestrator asks for.
+A group process runs as many groups as the orchestrator asks for. With a store, each group also saves its own entities of the saved kinds, in the background.
 
 ## Spatial Layer Cells
 
@@ -35,7 +35,7 @@ A cell rebuilds everything from the reports every tick. So moving an area to ano
 
 ## The orchestrator
 
-The orchestrator decides which groups and cells are in use and which cell owns each chunk, and publishes that as the **assignment**. It also places new entities: players who join, and entities your game spawns (it gives those their ids). It splits entities between groups by count while keeping neighbors together; [Scaling and handoffs](/Worldmesh/concepts/scaling/) shows how.
+The orchestrator decides which groups and cells are in use and which cell owns each chunk, and publishes that as the **assignment**. It also places new entities: players who join, entities your game spawns (it gives those their ids), and saved entities when the world starts. It splits entities between groups by count while keeping neighbors together; [Scaling and handoffs](/Worldmesh/concepts/scaling/) shows how.
 
 It never sees game traffic and never runs game code.
 

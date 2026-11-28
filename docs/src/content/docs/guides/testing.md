@@ -47,6 +47,8 @@ fn a_sword_hit_lands_on_the_next_tick_in_another_group() {
 | `step()`, `run(n)`, `run_ms(ms)` | Runs one tick, `n` ticks, or about `ms` of world time |
 | `run_until(max, \|w\| ...)` | Runs until a condition holds. False if it didn't within `max` ticks. |
 | `lose(pct)` | Drops `pct` % of the messages between processes from now on, in a fixed sequence, like an overloaded bus |
+| `save_to(store)`, `save_every(ticks)` | Saves the world's saved kinds to a `MemoryStore`, checking each entity every `ticks` ticks (10 s by default) |
+| `restart()` | Every process stops and starts again: players are gone, unsaved changes are lost, saved entities come back |
 
 Entities your game spawns with `me.spawn` get ids from 2³¹ up and stay in the group that spawned them.
 
@@ -72,7 +74,25 @@ Entities your game spawns with `me.spawn` get ids from 2³¹ up and stay in the 
 - **Across groups**: put the two entities in different groups with `join_in` or `spawn_in`. It should make no difference, and now you know it doesn't.
 - **During a handoff**: `hand_off` the target in the same step you send it something. A `send_reliable` should land exactly once.
 - **On a lossy bus**: `w.lose(30)` drops 30% of the messages between processes. Every `send_reliable` should still land exactly once (run until `w.unconfirmed() == 0`), while some `send`s go missing. Code that must work either way shouldn't care.
+- **Saving**: see [Saving and restarting](#saving-and-restarting).
 - **What players see**: `view` and `events_seen` catch a component you forgot to make visible (or one you didn't mean to), and an event placed where nobody can see it.
 - **The client's JSON**: `w.rules().command_from_json("use", json)` proves the gateway reads what your client sends, under the name it sends it.
 
 The medieval example's `tests.rs` does all of these.
+
+## Saving and restarting
+
+For a kind you [save](/Worldmesh/concepts/saving/), check it comes back right:
+
+```rust
+let store = Arc::new(MemoryStore::default());
+let mut w = TestWorld::new(game::world(), 2, 2);
+w.save_to(store.clone()).save_every(5);
+let chest = w.spawn_in(1, Spawn::new("chest", 20.5, 12.5));
+// ... put something in it, then let it be written:
+w.run(6);
+w.restart();
+assert_eq!(w.entity(chest).unwrap().get::<Inventory>(), Some(&expected));
+```
+
+`store.entities()` shows what's saved. Restarting right after a change, before `save_every` ticks pass, shows what a crash would lose.

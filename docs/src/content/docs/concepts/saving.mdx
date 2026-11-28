@@ -1,0 +1,104 @@
+---
+title: Saving and loading
+description: Which entities survive a restart, when they're written, what a crash can lose, and how saved data copes with your game changing.
+---
+
+import SaveTimeline from '../../../components/diagrams/SaveTimeline.astro';
+
+A world keeps its entities in the groups' memory. With a store, it also saves the kinds you choose, and brings them back when the world starts again: after a deploy, a crash, or turning everything off for the night.
+
+## Choose what's saved
+
+Mark the kinds that should survive:
+
+```rust
+world
+    .kind("chest", Bundle::new().with(Inventory::default()))
+    .saved("chest");
+```
+
+For each entity of a saved kind, the store keeps its kind, its position and every component, under the component's name. That's enough to bring it back exactly as it was.
+
+Some things aren't saved:
+
+- **Players' entities**, whatever their kind. Bringing a player back as their character needs to know who they are when they connect again, which comes with login ([issue #23](https://github.com/OminousOne/Worldmesh/issues/23)) and accounts ([issue #5](https://github.com/OminousOne/Worldmesh/issues/5)).
+- **Kinds you didn't mark**, like short-lived projectiles, or monsters your game respawns anyway.
+- **Worldmesh's own bookkeeping**: actions in flight, inputs not yet due, recent positions. A restored entity starts these fresh.
+
+## Run with a store
+
+Give the groups and the orchestrator the same store, before the role:
+
+```sh
+my-game --store postgres://user:password@db/my_world group
+my-game --store postgres://user:password@db/my_world orchestrator
+```
+
+Or set `STORE_URL` for every process: the gateways and cells ignore it. Without a store, nothing is saved, as before. Use one database per world: the table, `worldmesh_entities`, is created on first connect.
+
+The medieval example saves its bots. Run it with `make example`, spawn some bots and hurt a few, then stop everything with `make down` and start it again: they're back where they were, as hurt as they were. To start fresh, delete the saved data with `docker compose -f examples/medieval/docker-compose.yml down -v`.
+
+## When it's written
+
+Each group saves its own entities. Every saved entity is checked once per save period (10 s by default, `--save-every-ms`), each at its own moment so the writes are spread evenly. It's written only if something changed. New entities and removals are written right away.
+
+Writes happen in batches, in the background. If the database is unreachable, the simulation carries on and the writes wait and are retried, the newest version of each entity winning.
+
+So a crash loses at most one save period of changes to each entity:
+
+<SaveTimeline />
+
+Each write carries the tick it was made on, and the store ignores a write older than what it already has. So when an entity moves to another group, a late write from its old group never overwrites a newer one. A removal is kept as a marker for an hour for the same reason, so a late write can't bring the entity back.
+
+## When the world starts
+
+1. The orchestrator reads the list of saved entities. New entities never get the id of a saved one: spawns wait for the list, which takes milliseconds.
+2. It waits about 4 seconds, until it has heard from every group, so it knows which entities are already in the world.
+3. It places the saved entities that aren't, the way it places everyone: [neighbors together, the same number per group](/Worldmesh/concepts/scaling/#changing-the-number-of-groups).
+4. Each group reads its share from the store and simulates it from the next tick. The orchestrator asks again for any that don't show up in a group's heartbeats within 5 seconds.
+
+Restarting the orchestrator on its own loads nothing twice: everything still in the world is in the groups' heartbeats.
+
+## Changing your game
+
+Saved components are JSON by name, read back with your current types:
+
+| You changed | What happens to saved entities |
+| --- | --- |
+| Added a component to a kind | They get it from the kind's defaults |
+| Added a field to a component | Give it `#[serde(default)]` and they get its default. Without it, the old data doesn't read: the component is left out with a warning, and comes from the kind's defaults if the kind has it |
+| Removed a component from the game | It's left out when they load, with a warning |
+| Renamed a component type | Its saved data is left out, unless it keeps its old name with `#[worldmesh(name = "old_name")]` |
+| Removed a kind | Its entities aren't loaded (with a warning), and stay in the table |
+
+One thing isn't remembered: removing one of a kind's default components from a running entity. On load it comes back from the defaults. Use a marker component, or a value, instead.
+
+## Looking at the data
+
+It's one table, one row per entity, readable with any SQL tool:
+
+| Column | |
+| --- | --- |
+| `id` | The entity's id |
+| `kind` | Its kind's name |
+| `x`, `y` | Its position |
+| `tick` | The tick it was written on |
+| `components` | Every component as JSON, by name. Null for a removed entity |
+| `saved_at` | When it was written |
+
+```sql
+-- Every saved bot, with its health
+SELECT id, x, y, components->'health' AS health
+FROM worldmesh_entities
+WHERE kind = 'bot' AND components IS NOT NULL;
+```
+
+Back it up like any database, for example with `pg_dump`.
+
+## Testing
+
+`TestWorld::save_to` saves to an in-memory store, and `restart()` stops every process and brings the saved entities back. See [Testing game rules](/Worldmesh/guides/testing/#saving-and-restarting).
+
+:::note
+Saved entities come back when the whole world starts. A single group that dies mid-run still loses its entities until then. Bringing them back right away is [issue #8](https://github.com/OminousOne/Worldmesh/issues/8).
+:::

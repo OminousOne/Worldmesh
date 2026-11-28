@@ -71,6 +71,8 @@ export type ProcessStats = {
   /** Sure deliveries sent again, and given up on, per second. */
   resent?: number;
   lost?: number;
+  /** Entities written to the store per second (groups that save). */
+  saved?: number;
   queries: number;
   views: number;
   areas: number;

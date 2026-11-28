@@ -1,0 +1,276 @@
+//! Postgres: one table, `worldmesh_entities`, one row per entity, its components as `jsonb`.
+//! The table is created on first connect. Use one database (or schema) per world.
+//!
+//! TLS follows the URL's `sslmode`: `prefer` (the default) uses TLS when the server offers it,
+//! `require` insists, `disable` never does. Certificates are checked against the system's
+//! trusted roots.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+use tokio::sync::{Mutex, MutexGuard};
+use tokio_postgres::config::Host;
+use tokio_postgres::{Client, Config};
+use tokio_postgres_rustls::MakeRustlsConnect;
+use tracing::{info, warn};
+
+use crate::{BoxFuture, Change, EntityId, SavedEntity, Store};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS worldmesh_entities (
+    id         bigint PRIMARY KEY,
+    kind       text NOT NULL,
+    x          real NOT NULL,
+    y          real NOT NULL,
+    tick       bigint NOT NULL,
+    components jsonb,
+    saved_at   timestamptz NOT NULL DEFAULT now()
+);
+COMMENT ON TABLE worldmesh_entities IS
+    'Worldmesh saved entities. components is null for a removed entity (kept a while so a late save cannot bring it back).';
+";
+
+/// Insert or update each entity, unless what's stored is newer (by tick).
+const WRITE: &str = "
+INSERT INTO worldmesh_entities (id, kind, x, y, tick, components)
+SELECT * FROM unnest($1::bigint[], $2::text[], $3::real[], $4::real[], $5::bigint[], $6::jsonb[])
+ON CONFLICT (id) DO UPDATE SET
+    kind = EXCLUDED.kind, x = EXCLUDED.x, y = EXCLUDED.y, tick = EXCLUDED.tick,
+    components = EXCLUDED.components, saved_at = now()
+WHERE worldmesh_entities.tick <= EXCLUDED.tick
+";
+
+pub struct PostgresStore {
+    config: Config,
+    tls: MakeRustlsConnect,
+    /// One connection, opened again if it drops.
+    client: Mutex<Option<Client>>,
+    describe: String,
+}
+
+impl PostgresStore {
+    /// Connect (creating the table if it's missing).
+    pub async fn connect(url: &str) -> Result<Self> {
+        let config: Config = url.parse().context("reading the Postgres URL")?;
+        let store = Self {
+            describe: describe(&config),
+            tls: tls()?,
+            config,
+            client: Mutex::new(None),
+        };
+        drop(store.client().await?);
+        info!(store = store.describe, "connected to Postgres");
+        Ok(store)
+    }
+
+    /// The connection, opened (again) if needed.
+    async fn client(&self) -> Result<MutexGuard<'_, Option<Client>>> {
+        let mut guard = self.client.lock().await;
+        if guard.as_ref().is_none_or(Client::is_closed) {
+            let (client, connection) = self
+                .config
+                .connect(self.tls.clone())
+                .await
+                .with_context(|| format!("connecting to {}", self.describe))?;
+            tokio::spawn(async move {
+                if let Err(err) = connection.await {
+                    warn!(%err, "Postgres connection closed");
+                }
+            });
+            client
+                .batch_execute(SCHEMA)
+                .await
+                .context("creating the worldmesh_entities table")?;
+            *guard = Some(client);
+        }
+        Ok(guard)
+    }
+}
+
+impl Store for PostgresStore {
+    fn write(&self, changes: Vec<Change>) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let n = changes.len();
+            let (mut ids, mut kinds, mut xs, mut ys, mut ticks, mut components) = (
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+            );
+            for c in changes {
+                let tick = i64::try_from(c.tick()).unwrap_or(i64::MAX);
+                match c {
+                    Change::Save(e) => {
+                        ids.push(i64::from(e.id));
+                        kinds.push(e.kind);
+                        xs.push(e.x);
+                        ys.push(e.y);
+                        ticks.push(tick);
+                        components.push(Some(Value::Object(e.components.into_iter().collect())));
+                    }
+                    Change::Remove { id, .. } => {
+                        ids.push(i64::from(id));
+                        kinds.push(String::new());
+                        xs.push(0.0);
+                        ys.push(0.0);
+                        ticks.push(tick);
+                        components.push(None);
+                    }
+                }
+            }
+            let guard = self.client().await?;
+            let client = guard.as_ref().expect("connected");
+            client
+                .execute(WRITE, &[&ids, &kinds, &xs, &ys, &ticks, &components])
+                .await
+                .context("saving entities")?;
+            Ok(())
+        })
+    }
+
+    fn index(&self) -> BoxFuture<'_, Result<Vec<(EntityId, f32, f32)>>> {
+        Box::pin(async move {
+            let guard = self.client().await?;
+            let rows = guard
+                .as_ref()
+                .expect("connected")
+                .query(
+                    "SELECT id, x, y FROM worldmesh_entities WHERE components IS NOT NULL",
+                    &[],
+                )
+                .await
+                .context("listing saved entities")?;
+            Ok(rows
+                .iter()
+                .filter_map(|r| Some((u32::try_from(r.get::<_, i64>(0)).ok()?, r.get(1), r.get(2))))
+                .collect())
+        })
+    }
+
+    fn read(&self, ids: Vec<EntityId>) -> BoxFuture<'_, Result<Vec<SavedEntity>>> {
+        Box::pin(async move {
+            let ids: Vec<i64> = ids.into_iter().map(i64::from).collect();
+            let guard = self.client().await?;
+            let rows = guard
+                .as_ref()
+                .expect("connected")
+                .query(
+                    "SELECT id, kind, x, y, tick, components FROM worldmesh_entities \
+                     WHERE id = ANY($1) AND components IS NOT NULL",
+                    &[&ids],
+                )
+                .await
+                .context("reading saved entities")?;
+            let mut out = Vec::with_capacity(rows.len());
+            for r in rows {
+                let Ok(id) = u32::try_from(r.get::<_, i64>(0)) else {
+                    continue;
+                };
+                let components = match r.get::<_, Value>(5) {
+                    Value::Object(map) => map.into_iter().collect::<BTreeMap<_, _>>(),
+                    other => {
+                        warn!(
+                            id,
+                            ?other,
+                            "a saved entity's components aren't an object; skipped"
+                        );
+                        continue;
+                    }
+                };
+                out.push(SavedEntity {
+                    id,
+                    kind: r.get(1),
+                    x: r.get(2),
+                    y: r.get(3),
+                    tick: u64::try_from(r.get::<_, i64>(4)).unwrap_or(0),
+                    components,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn forget_removed(&self, older_than: Duration) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(async move {
+            let guard = self.client().await?;
+            let n = guard
+                .as_ref()
+                .expect("connected")
+                .execute(
+                    "DELETE FROM worldmesh_entities WHERE components IS NULL \
+                     AND saved_at < now() - make_interval(secs => $1)",
+                    &[&older_than.as_secs_f64()],
+                )
+                .await
+                .context("forgetting removed entities")?;
+            Ok(n)
+        })
+    }
+
+    fn describe(&self) -> String {
+        self.describe.clone()
+    }
+}
+
+/// `postgres://user@host:port/database`, without the password.
+fn describe(config: &Config) -> String {
+    let host = match config.get_hosts().first() {
+        Some(Host::Tcp(h)) => h.clone(),
+        #[cfg(unix)]
+        Some(Host::Unix(p)) => p.display().to_string(),
+        None => "localhost".into(),
+    };
+    let port = config.get_ports().first().copied().unwrap_or(5432);
+    let user = config.get_user().unwrap_or("");
+    let db = config.get_dbname().unwrap_or("");
+    format!("postgres://{user}@{host}:{port}/{db}")
+}
+
+/// TLS with the system's trusted roots (used when the URL's sslmode asks for it).
+fn tls() -> Result<MakeRustlsConnect> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert);
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(MakeRustlsConnect::new(config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs against a real Postgres when `WORLDMESH_TEST_POSTGRES` holds its URL (the table is
+    /// dropped first, so use a throwaway database).
+    #[tokio::test]
+    async fn behaves_like_a_store() {
+        let Ok(url) = std::env::var("WORLDMESH_TEST_POSTGRES") else {
+            eprintln!("skipped: set WORLDMESH_TEST_POSTGRES to a throwaway database's URL");
+            return;
+        };
+        let store = PostgresStore::connect(&url).await.unwrap();
+        {
+            let guard = store.client().await.unwrap();
+            guard
+                .as_ref()
+                .unwrap()
+                .batch_execute("DROP TABLE worldmesh_entities")
+                .await
+                .unwrap();
+        }
+        *store.client.lock().await = None; // reconnect, creating the table again
+        crate::tests::behaves(&store).await;
+        assert!(store.describe().starts_with("postgres://"));
+        assert!(!store.describe().contains("secret"));
+    }
+}

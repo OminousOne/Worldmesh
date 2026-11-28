@@ -49,4 +49,4 @@ Cells own equal runs of chunks along a Hilbert curve, so each cell's area is com
 - A **cell** that stops is dropped, and its area is re-split among the rest.
 - A **gateway** that stops is noticed within 3 seconds, and the orchestrator removes its players' entities. They reconnect, through it or any other gateway.
 
-There's no persistence yet, so a dead group's bots and monsters don't come back.
+A dead group's [saved](/Worldmesh/concepts/saving/) entities come back the next time the whole world starts, as last written. Bringing them back right away is [issue #8](https://github.com/OminousOne/Worldmesh/issues/8).

@@ -148,6 +148,9 @@ pub(crate) struct Meta {
     /// or forwarded) never undoes it.
     #[serde(default)]
     pub input_seq: u64,
+    /// A hash of what was last saved to the store (0: never saved), so only changes are written.
+    #[serde(default)]
+    pub saved: u64,
 }
 
 /// An entity and its bookkeeping, as simulated by a group.

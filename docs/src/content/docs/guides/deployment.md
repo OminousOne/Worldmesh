@@ -1,9 +1,9 @@
 ---
 title: Running a world
-description: The processes to run, how they find each other, and what to watch.
+description: The processes to run, how they find each other, where saved entities live, and what to watch.
 ---
 
-A world is NATS plus four kinds of process, all from your game's one binary:
+A world is NATS plus four kinds of process, all from your game's one binary, and a database if it saves entities:
 
 | Process | How many | Notes |
 | --- | --- | --- |
@@ -12,6 +12,7 @@ A world is NATS plus four kinds of process, all from your game's one binary:
 | Group processes | Any number | Each runs as many Server Entity Groups as the orchestrator asks for |
 | Spatial Layer Cells | Any number | One cell per process. Run a few more than you use, to scale into. |
 | Gateways | Any number, down to one per player | Each holds its players' WebSockets. Put them behind a load balancer. |
+| Postgres | 1 database per world, if it saves | Groups and the orchestrator connect to it. See [Saving](#saving). |
 
 Group processes, cells and gateways pick their own ids, so you can run any number of identical containers with no configuration. Every process needs the same `NATS_URL` and `TICK_HZ`.
 
@@ -40,6 +41,20 @@ export NATS_URL=nats://nats-1:4222,nats://nats-2:4222,nats://nats-3:4222
 
 A few subjects reach every process of a role: assignments, where players are looking, and actions sent to everyone. They're small, or rare, or both.
 
+## Saving
+
+If your game marks kinds as [saved](/Worldmesh/concepts/saving/), give the groups and the orchestrator a Postgres database:
+
+```sh
+export STORE_URL=postgres://worldmesh:secret@db:5432/my_world
+```
+
+- **One database per world.** The table, `worldmesh_entities`, is created on first connect.
+- **TLS** follows the URL's `sslmode`: `prefer` (the default) uses it when the server offers it, `sslmode=require` insists on it, and `sslmode=disable` turns it off. Certificates are checked against the system's trusted roots.
+- **The database can go away.** The world keeps running, and writes wait and are retried. Anything not yet written when a group process stops is lost, up to `--save-every-ms` of changes per entity.
+- **Starting fresh** means emptying the table (`TRUNCATE worldmesh_entities`) before the world starts.
+- **Backups** are ordinary Postgres backups, like `pg_dump`.
+
 ## In production
 
 :::danger
@@ -47,16 +62,17 @@ Never pass `--allow-debug` to a public gateway. It lets any connected player res
 :::
 
 - **Clocks**: every process works out the current tick from its system clock, so keep hosts in sync with NTP. A host a few ms off delivers a few ms early or late; one a whole tick off makes its groups lag.
-- **Network**: groups and cells only talk to NATS. Only gateways need to be reachable from outside.
+- **Network**: groups and cells only talk to NATS, and groups and the orchestrator to Postgres if the world saves. Only gateways need to be reachable from outside.
+- **Secrets**: `STORE_URL` holds the database password. Pass it as a secret, not in a committed file.
 - **Health**: gateways answer `GET /health` with `ok`.
 - **Logs**: `RUST_LOG=info`, the default, logs registrations, assignments, handoffs and warnings. `RUST_LOG=worldmesh=debug` adds per-tick detail.
 
 ## What to watch
 
-Every process publishes its numbers once a second: CPU, memory, bus and WebSocket traffic, entities, tick time and load, actions, handoffs, spatial queries and views. Gateways pass them on to players with the debug panel open, and its metrics view shows the last minute.
+Every process publishes its numbers once a second: CPU, memory, bus and WebSocket traffic, entities, tick time and load, actions, handoffs, spatial queries, views and entities saved. Gateways pass them on to players with the debug panel open, and its metrics view shows the last minute.
 
 The number to watch is each group's and cell's **load**: the share of each tick it spends working. Past about 50%, add groups or cells.
 
 ## Not there yet
 
-There's no authentication (any WebSocket client can join), no persistence (entities live in memory), and scaling is manual. The [issues](https://github.com/OminousOne/Worldmesh/issues) track what's next.
+There's no authentication (any WebSocket client can join), players aren't saved (that needs accounts), and scaling is manual. The [issues](https://github.com/OminousOne/Worldmesh/issues) track what's next.

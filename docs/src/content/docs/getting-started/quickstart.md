@@ -15,13 +15,13 @@ From the repository root:
 make example
 ```
 
-This starts NATS, the orchestrator, two group processes, three Spatial Layer Cells, a gateway and the client. Open [localhost:5173](http://localhost:5173). Open a second tab for a second player.
+This starts NATS, Postgres, the orchestrator, two group processes, three Spatial Layer Cells, a gateway and the client. Open [localhost:5173](http://localhost:5173). Open a second tab for a second player.
 
-Stop it with `make down`.
+Stop it with `make down`. Bots are saved, so they're there again next time. To start the next run fresh, stop it with `docker compose -f examples/medieval/docker-compose.yml down -v` instead.
 
 ### Without Docker
 
-You need Rust 1.87 or newer, Node 22, and a [NATS server](https://docs.nats.io/running-a-nats-service/introduction/installation) on port 4222.
+You need Rust 1.87 or newer, Node 22, and a [NATS server](https://docs.nats.io/running-a-nats-service/introduction/installation) on port 4222. To save bots too, have a Postgres database and add `--store postgres://user:password@localhost/medieval` before the role on the orchestrator and group lines.
 
 ```sh
 cargo build --release -p medieval
@@ -57,5 +57,6 @@ The panel on the right is `@worldmesh/debug`. Try these:
 4. Press <kbd>B</kbd> for the bus view: every process around NATS, and every message between them.
 5. Set **Fake lag** on your own group to 300 ms. Your unit still answers your keys at once (that's prediction), and the rest of the world keeps its pace.
 6. Press <kbd>M</kbd> for CPU, memory and traffic per process.
+7. Hurt a few bots, wait 10 seconds, then `make down` and `make example` again. They're back where they were, still hurt: they're [saved](/Worldmesh/concepts/saving/) in Postgres.
 
 The [debug panel guide](/Worldmesh/guides/debug-panel/) lists every control.

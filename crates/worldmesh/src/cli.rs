@@ -10,8 +10,10 @@
 //!
 //! Every option can also come from an environment variable (shown in `--help`), which suits
 //! containers: run any number of identical `group` or `spatial` containers and they pick their
-//! own ids.
+//! own ids. Options before the role (`--nats-url`, `--tick-hz`, `--store`, `--save-every-ms`)
+//! are the same for every process in a world.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -43,6 +45,17 @@ pub struct Cli {
     #[arg(long, env = "TICK_HZ", default_value_t = time::DEFAULT_TICK_HZ)]
     pub tick_hz: u32,
 
+    /// Where saved entities are kept: `postgres://user:password@host/database`. Group processes
+    /// write to it, and the orchestrator brings saved entities back from it when the world
+    /// starts; other roles ignore it. Without it, nothing is saved.
+    #[arg(long, env = "STORE_URL")]
+    pub store: Option<String>,
+
+    /// How often each saved entity is checked, and written if it changed, in ms. New entities
+    /// and removals are written right away.
+    #[arg(long, env = "SAVE_EVERY_MS", default_value_t = 10_000)]
+    pub save_every_ms: u64,
+
     #[command(subcommand)]
     pub role: Role,
 }
@@ -71,7 +84,8 @@ pub enum Role {
         /// NATS monitoring endpoint (host:port) to include NATS in the debug graphs.
         #[arg(long, env = "NATS_MONITOR")]
         nats_monitor: Option<String>,
-        /// Accept debug panel commands (scaling, fake lag) from players. Development only.
+        /// Accept debug panel commands (scaling, fake lag, fake loss) from players. Development
+        /// only.
         #[arg(long, env = "ALLOW_DEBUG")]
         allow_debug: bool,
     },
@@ -107,8 +121,26 @@ pub async fn run_with(world: World, cli: Cli) -> Result<()> {
     let rules = world.build();
     let config = rules.config;
 
+    // Only groups (writing) and the orchestrator (loading) use the store.
+    let store = match (&cli.role, &cli.store) {
+        (Role::Group { .. } | Role::Orchestrator { .. }, Some(url)) => {
+            if !rules.saves_anything() {
+                warn!("--store is set, but no kind is saved: mark kinds with world.saved(kind)");
+            }
+            Some(open_store_with_retry(url).await?)
+        }
+        _ => None,
+    };
+
     match cli.role {
-        Role::Group { group_id } => group::run(nats, rules, group_id).await,
+        Role::Group { group_id } => {
+            let saving = store.map(|store| group::Saving {
+                saver: worldmesh_store::Saver::spawn(store.clone()),
+                store,
+                every: Duration::from_millis(cli.save_every_ms.max(1)),
+            });
+            group::run(nats, rules, group_id, saving).await
+        }
         Role::Spatial { spatial_id } => spatial::run(nats, config, spatial_id).await,
         Role::Gateway {
             listen,
@@ -127,7 +159,37 @@ pub async fn run_with(world: World, cli: Cli) -> Result<()> {
             .await
         }
         Role::Orchestrator { groups, spatial } => {
-            orchestrator::run(nats, config, groups, spatial).await
+            orchestrator::run(nats, config, groups, spatial, store).await
+        }
+    }
+}
+
+/// Open the store, retrying every second while it can't be reached (it may still be starting).
+/// A URL it doesn't understand is an error straight away.
+async fn open_store_with_retry(url: &str) -> Result<Arc<dyn worldmesh_store::Store>> {
+    // Groups and the orchestrator are separate processes, so they need a store they share: an
+    // in-memory one would give each its own.
+    let known = ["postgres://", "postgresql://"];
+    if !known.iter().any(|k| url.trim().starts_with(k)) {
+        anyhow::bail!("--store {url:?}: use postgres://user:password@host/database");
+    }
+    let mut tries = 0u32;
+    loop {
+        match worldmesh_store::open(url).await {
+            Ok(store) => {
+                info!(store = store.describe(), "saving to the store");
+                return Ok(store);
+            }
+            Err(err) => {
+                if tries.is_multiple_of(10) {
+                    warn!(
+                        err = format!("{err:#}"),
+                        "can't reach the store yet: retrying"
+                    );
+                }
+                tries += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
         }
     }
 }

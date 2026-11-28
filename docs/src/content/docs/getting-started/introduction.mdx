@@ -86,7 +86,7 @@ Game code always runs as one entity, through `Me`. It changes only that entity, 
 | Path | What it is |
 | --- | --- |
 | `crates/worldmesh` | The library your game depends on. It puts the crates below together. |
-| `crates/worldmesh-*` | One crate per role (`sim`, `spatial`, `orchestrator`, `gateway`), plus `core`, `testing` and the derive macros |
+| `crates/worldmesh-*` | One crate per role (`sim`, `spatial`, `orchestrator`, `gateway`), plus `core`, `store` (saving), `testing` and the derive macros |
 | `packages/client` | `@worldmesh/client`: snapshots, interpolation and prediction in the browser |
 | `packages/debug` | `@worldmesh/debug`: the debug panel |
 | `examples/hello` | Tag, the smallest complete game |
@@ -95,4 +95,4 @@ Game code always runs as one entity, through `Me`. It changes only that entity, 
 
 ## Status
 
-Worldmesh is young (0.1). It works end to end and is tested, including thousands of fighting bots across groups. Scaling is manual (from the debug panel), and there's no persistence or authentication yet. The [issues](https://github.com/OminousOne/Worldmesh/issues) list what's next.
+Worldmesh is young (0.1). It works end to end and is tested, including thousands of fighting bots across groups. It [saves](/Worldmesh/concepts/saving/) the kinds you choose to Postgres, but not players yet, scaling is manual (from the debug panel), and there's no authentication yet. The [issues](https://github.com/OminousOne/Worldmesh/issues) list what's next.

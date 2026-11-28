@@ -53,10 +53,10 @@ async fn main() -> anyhow::Result<()> {
 ## Command line
 
 ```text
-my-game [--nats-url URL] [--tick-hz N] <ROLE> [OPTIONS]
+my-game [--nats-url URL] [--tick-hz N] [--store URL] [--save-every-ms MS] <ROLE> [OPTIONS]
 ```
 
-Every option can also be set with the environment variable under it.
+Every option can also be set with the environment variable under it. The options before the role are the same for every process in a world.
 
 <div class="wm-aligned">
 
@@ -64,6 +64,8 @@ Every option can also be set with the environment variable under it.
 | --- | --- |
 | `--nats-url` <br /> `NATS_URL` | The bus. For a NATS cluster, list its servers, separated by commas. Default `nats://127.0.0.1:4222`. |
 | `--tick-hz` <br /> `TICK_HZ` | Ticks per second, the same in every process. Default `10`. |
+| `--store` <br /> `STORE_URL` | Where saved entities are kept: `postgres://user:password@host/database`. Groups save to it and the orchestrator loads from it when the world starts; the other roles ignore it. None by default: nothing is saved. See [Saving and loading](/Worldmesh/concepts/saving/). |
+| `--save-every-ms` <br /> `SAVE_EVERY_MS` | How often each saved entity is checked, and written if it changed. Default `10000`. |
 
 ### `orchestrator`
 
@@ -110,3 +112,6 @@ Every option can also be set with the environment variable under it.
 | `position_at` trail | 20 ticks |
 | Entities per spatial query results message | 4,000. More are split into several messages. |
 | A process is dead after | 3 s without heartbeats |
+| Saved entities loaded, after the orchestrator starts | About 4 s, once it has heard from every group |
+| A group asked again for a saved entity it hasn't loaded | After 5 s, up to 3 times |
+| Removal markers kept in the store | 1 hour |

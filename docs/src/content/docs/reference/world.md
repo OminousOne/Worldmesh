@@ -32,6 +32,7 @@ worldmesh::run(world).await
 | `system(stage, f)` | `Fn(&mut Me)`, for every entity, every tick |
 | `system_for::<T>(stage, f)` | The same, only for entities with a `T` |
 | `kind(name, bundle)` | A kind of entity and its starting components. Calling it again with the same name adds to it. |
+| `saved(name)` | Saves entities of this kind when the world runs with a store, so they come back after a restart. Players' entities aren't saved. See [Saving and loading](/Worldmesh/concepts/saving/). |
 | `join(f)` | Where and as what a player appears: `Fn(EntityId) -> Spawn`. Required. |
 | `welcome(key, value)` | Something every player gets when they connect, under `key` |
 

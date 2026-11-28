@@ -295,6 +295,9 @@ pub struct ProcessStats {
     pub resent: f32,
     #[serde(default)]
     pub lost: f32,
+    /// Entities written to the store per second.
+    #[serde(default)]
+    pub saved: f32,
     /// Spatial queries per second (group: made; Spatial Layer Cell: answered).
     #[serde(default)]
     pub queries: f32,
@@ -418,6 +421,8 @@ pub enum GroupCommandKind {
     Release { moves: Vec<(EntityId, GroupId)> },
     /// A player disconnected (sent to every group, so a late handoff or spawn is dropped too).
     Leave { id: EntityId },
+    /// Bring these saved entities back: read them from the world's store and simulate them.
+    Load { ids: Vec<EntityId> },
 }
 
 /// An entity to create. `id` is 0 in a [`SpawnRequest`] (the orchestrator fills it in).

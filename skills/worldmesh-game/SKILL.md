@@ -69,6 +69,7 @@ async fn main() -> anyhow::Result<()> {
 Components and messages derive `Component` / `Message` plus `Serialize, Deserialize, Clone`. Names default to snake_case of the type; `#[worldmesh(name = "...")]` overrides. Two components or messages can't share a name (the world panics when built).
 
 - `kind(name, bundle)` again with an existing name **adds** components to that kind, so each plugin contributes its own components to shared kinds ("hero", "bot").
+- `saved(name)` makes a kind survive restarts when the world runs with a store (`--store`/`STORE_URL`): its entities' components are saved as JSON by name and loaded back with your current types. Players' entities are never saved. Mark things that should persist (chests, buildings, named NPCs), not throwaway ones (projectiles, respawning monsters).
 - A message is exactly one of command, action or event. Commands and actions can have **any number of handlers**, across plugins, run in registration order (stopping if one despawns the entity).
 - Systems run in stages: `Stage::First` (decide, AI), `Stage::Update` (do, movement), `Stage::Last` (clean up, respawn, spatial queries). Each stage runs across all entities before the next. Commands and actions are handled before `First`.
 
@@ -95,6 +96,7 @@ Components and messages derive `Component` / `Message` plus `Serialize, Deserial
 9. Inputs are "held from now on" and come with a sub-step: apply direction changes at `t.sub` of `me.config().input_substeps` so client prediction matches exactly. Movement must be deterministic `f32` math.
 10. Make visible only what others need, and ask only for what you'll read (`Query::with::<T>()`): answers dominate bus traffic in crowds. Ask only from entities that need it, staggered (`(tick + id) % every == 0`).
 11. Spawned entities get ids from `worldmesh::SPAWNED_ID_START` (2^31); players have ids below it.
+12. For saved kinds, keep old saved data loadable: a new component field needs `#[serde(default)]`; renaming a component type keeps the old name with `#[worldmesh(name = "old_name")]`. A component added to a kind comes from its defaults; a removed one is dropped with a warning. Don't model state as "a default component removed at runtime": on load it comes back from the defaults, so use a marker component or a value.
 
 ## Testing (do this before running servers)
 
@@ -114,9 +116,13 @@ w.events::<Hurt>(); w.event_names(); w.view(alice); w.events_seen::<Hurt>(alice)
 w.view(alice)[0].get::<Health>();                       // what a player sees (visible components)
 w.hand_off(bob, 1); w.run_until(60, |w| /* condition */ true); w.run_ms(3000);
 w.rules().command_from_json("use", serde_json::json!({ "slot": 0, "target": 2 })); // what the gateway accepts
+
+let store = Arc::new(worldmesh::store::MemoryStore::default());
+w.save_to(store.clone()).save_every(5);             // saved kinds, checked every 5 ticks
+w.run(6); w.restart();                              // a full restart: saved entities come back
 ```
 
-Test both sides of every check, entities in different groups, a handoff in the same step as an action, a lossy bus (`w.lose(30)`, then run until `w.unconfirmed() == 0`) for anything sent with `send_reliable`, what players can see, and that your client's JSON parses under the name it sends.
+Test both sides of every check, entities in different groups, a handoff in the same step as an action, a lossy bus (`w.lose(30)`, then run until `w.unconfirmed() == 0`) for anything sent with `send_reliable`, what players can see, and that your client's JSON parses under the name it sends. For a saved kind, test that it comes back after `restart()`.
 
 ## Checklist for a new ability or behaviour
 

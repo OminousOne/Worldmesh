@@ -1,5 +1,6 @@
 //! A tiny game used by the library's own tests: units walk one tile per tick, and players can
-//! hit, blast and shout (sure to land), poke (throwaway), spawn and vanish. Shared with `worldmesh-testing`'s tests through the
+//! hit, blast and shout (sure to land), poke (throwaway), spawn and vanish. A unit no player
+//! controls is removed when its health reaches 0. Units are saved (players' aren't). Shared with `worldmesh-testing`'s tests through the
 //! `test-game` feature.
 
 use std::sync::Arc;
@@ -136,6 +137,9 @@ fn damage(me: &mut Me<'_>, &Damage(n): &Damage, from: &Incoming) {
     }
     let id = me.id;
     me.emit(Hurt { id, hp });
+    if hp <= 0 && !me.player {
+        me.despawn();
+    }
 }
 
 pub fn config() -> WorldConfig {
@@ -169,6 +173,8 @@ pub fn world() -> World {
                 .with(Walker::default())
                 .with(Log::default()),
         )
+        // Saved when the world has a store (players' units aren't: players aren't saved).
+        .saved("unit")
         .join(|_player| Spawn::new("unit", 10.5, 10.5));
     w
 }

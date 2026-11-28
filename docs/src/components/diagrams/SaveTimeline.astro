@@ -1,0 +1,189 @@
+---
+// One saved bot over 40 seconds: its health as it gets hit, and its group's checks every 10 s
+// (at its own moment in the period). Pick when the world crashes to see what comes back.
+const W = 720;
+const x0 = 64;
+const x1 = 690;
+const T = 40;
+const yOf = (hp: number) => 196 - hp * 1.4;
+const xOf = (t: number) => x0 + (t / T) * (x1 - x0);
+// Spawned at 0 (written at once, as new); hit at these times; checked at 3, 13, 23, 33.
+const hits = [6, 15, 27, 36];
+const checks = [3, 13, 23, 33];
+const hpAt = (t: number) => 100 - 20 * hits.filter((h) => h <= t).length;
+const steps: string[] = [`M${xOf(0)} ${yOf(100)}`];
+for (const h of hits) steps.push(`H${xOf(h)} V${yOf(hpAt(h))}`);
+steps.push(`H${xOf(T)}`);
+const path = steps.join(' ');
+// A check writes only if the health changed since the last write.
+const writes: { t: number; hp: number }[] = [{ t: 0, hp: 100 }];
+const unchanged: number[] = [];
+for (const c of checks) {
+  if (hpAt(c) !== writes[writes.length - 1].hp) writes.push({ t: c, hp: hpAt(c) });
+  else unchanged.push(c);
+}
+const data = JSON.stringify({ hits, writes, x0, x1, T });
+---
+
+<figure class="wm-figure not-content wm-save" data-save={data}>
+  <svg viewBox={`0 0 ${W} 250`} role="img" aria-label="A saved bot's health over 40 seconds, the moments its group saves it, and what a crash at a chosen moment brings back">
+    <g class="grid">
+      {[0, 50, 100].map((hp) => (
+        <g>
+          <line x1={x0} x2={x1} y1={yOf(hp)} y2={yOf(hp)} />
+          <text x={x0 - 10} y={yOf(hp) + 4} text-anchor="end">{hp}</text>
+        </g>
+      ))}
+      {[0, 10, 20, 30, 40].map((t) => (
+        <text x={xOf(t)} y="222" text-anchor="middle">{t} s</text>
+      ))}
+      <text class="axis" x={x0 - 10} y="34" text-anchor="end">health</text>
+    </g>
+    <path class="hp" d={path} />
+    {hits.map((h) => <text class="hit" x={xOf(h)} y={yOf(hpAt(h)) + 18} text-anchor="middle">hit</text>)}
+    {unchanged.map((c) => <circle class="check" cx={xOf(c)} cy="238" r="5" />)}
+    {writes.map((w) => <circle class="write" cx={xOf(w.t)} cy="238" r="6" />)}
+    <g class="crash" data-crash>
+      <line y1="30" y2="206" />
+      <line y1="230" y2="248" />
+      <rect class="tag" y="12" width="64" height="20" rx="10" />
+      <text class="tag-text" y="26" text-anchor="middle">crash</text>
+    </g>
+    <line class="back" data-back />
+    <circle class="back-dot" r="6" data-back-dot />
+  </svg>
+  <p class="wm-figure-readout" data-readout></p>
+  <div class="wm-figure-controls">
+    <label class="wm-slider">
+      <span>Crash at</span>
+      <input type="range" min="1" max="40" step="0.5" value="30" data-at />
+      <output data-out>30 s</output>
+    </label>
+    <span class="legend"><i class="write"></i> written <i class="check"></i> checked, unchanged</span>
+  </div>
+</figure>
+
+<style>
+  svg {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+  .grid line {
+    stroke: var(--wm-fig-grid);
+  }
+  .grid text {
+    font: 600 12px var(--__sl-font);
+    fill: var(--wm-fig-muted);
+  }
+  .hp {
+    fill: none;
+    stroke: var(--wm-fig-text);
+    stroke-width: 2.5;
+  }
+  .hit {
+    font: 600 11px var(--__sl-font);
+    fill: var(--wm-role-action);
+  }
+  circle.write,
+  i.write {
+    fill: var(--wm-role-group);
+    background: var(--wm-role-group);
+  }
+  circle.check {
+    fill: var(--wm-fig-bg);
+    stroke: var(--wm-role-group);
+    stroke-width: 2;
+  }
+  .crash line {
+    stroke: var(--wm-role-action);
+    stroke-width: 2.5;
+    stroke-dasharray: 6 4;
+  }
+  .crash .tag {
+    fill: var(--wm-role-action);
+  }
+  .crash .tag-text {
+    font: 700 12px var(--__sl-font);
+    fill: var(--wm-fig-bg);
+  }
+  .back {
+    stroke: var(--wm-role-bus);
+    stroke-width: 2.5;
+    stroke-dasharray: 2 4;
+    stroke-linecap: round;
+  }
+  .back-dot {
+    fill: var(--wm-role-bus);
+    stroke: var(--wm-fig-bg);
+    stroke-width: 2;
+  }
+  .legend {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: var(--sl-text-xs);
+    color: var(--wm-fig-muted);
+  }
+  .legend i {
+    display: inline-block;
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    margin-inline-start: 0.5rem;
+  }
+  .legend i.check {
+    border: 2px solid var(--wm-role-group);
+  }
+</style>
+
+<script>
+  for (const fig of document.querySelectorAll<HTMLElement>('.wm-save')) {
+    const { hits, writes, x0, x1, T } = JSON.parse(fig.dataset.save!) as {
+      hits: number[];
+      writes: { t: number; hp: number }[];
+      x0: number;
+      x1: number;
+      T: number;
+    };
+    const xOf = (t: number) => x0 + (t / T) * (x1 - x0);
+    const yOf = (hp: number) => 196 - hp * 1.4;
+    const input = fig.querySelector<HTMLInputElement>('[data-at]')!;
+    const out = fig.querySelector<HTMLOutputElement>('[data-out]')!;
+    const readout = fig.querySelector<HTMLElement>('[data-readout]')!;
+    const crash = fig.querySelector<SVGGElement>('[data-crash]')!;
+    const back = fig.querySelector<SVGLineElement>('[data-back]')!;
+    const dot = fig.querySelector<SVGCircleElement>('[data-back-dot]')!;
+    const s = (t: number) => `${t % 1 ? t.toFixed(1) : t} s`;
+
+    function show() {
+      const at = Number(input.value);
+      out.textContent = s(at);
+      const x = xOf(at);
+      for (const line of crash.querySelectorAll('line')) {
+        line.setAttribute('x1', String(x));
+        line.setAttribute('x2', String(x));
+      }
+      const tagX = Math.min(Math.max(x, x0 + 32), x1 - 32);
+      crash.querySelector('rect')!.setAttribute('x', String(tagX - 32));
+      crash.querySelector('text')!.setAttribute('x', String(tagX));
+      const last = [...writes].reverse().find((w) => w.t <= at)!;
+      back.setAttribute('x1', String(xOf(last.t)));
+      back.setAttribute('x2', String(x));
+      back.setAttribute('y1', String(yOf(last.hp)));
+      back.setAttribute('y2', String(yOf(last.hp)));
+      dot.setAttribute('cx', String(x));
+      dot.setAttribute('cy', String(yOf(last.hp)));
+      const lost = hits.filter((h) => h > last.t && h <= at);
+      const when = last.t === 0 ? 'when it was spawned' : `at ${s(last.t)}`;
+      readout.textContent =
+        `It comes back with ${last.hp} health, as written ${when}. ` +
+        (lost.length
+          ? `Lost: the ${lost.length > 1 ? 'hits' : 'hit'} at ${lost.map(s).join(' and ')}, not written yet.`
+          : 'Nothing lost: nothing changed since.');
+    }
+
+    input.addEventListener('input', show);
+    show();
+  }
+</script>

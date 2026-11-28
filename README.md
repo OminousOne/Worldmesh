@@ -17,7 +17,7 @@ Worldmesh is the networking, and none of the game. Every entity gets an id, a po
 - **an orchestrator**, which decides who owns what;
 - **gateways**, which hold players' WebSockets (as many as you need, down to one per player);
 
-all talking over [NATS](https://nats.io), one server or a cluster of many. An action sent to an entity on another machine, even one moving between servers, lands on the next tick and is never applied twice.
+all talking over [NATS](https://nats.io), one server or a cluster of many. An action sent to an entity on another machine, even one moving between servers, lands on the next tick and is never applied twice. With a Postgres store, the kinds you choose are saved as they change and come back when the world restarts.
 
 ```rust
 #[derive(Component, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -59,14 +59,14 @@ In the browser, `@worldmesh/client` interpolates everyone else and predicts your
 ## Try it
 
 ```sh
-make example   # Docker: NATS, every server role, and the client. Open http://localhost:5173
+make example   # Docker: NATS, Postgres, every server role, and the client. Open http://localhost:5173
 ```
 
 ## Repository
 
 | Path | What |
 | --- | --- |
-| [`crates/worldmesh`](crates/worldmesh) | The library (one crate per role under [`crates/`](crates), put together here) |
+| [`crates/worldmesh`](crates/worldmesh) | The library (one crate per role under [`crates/`](crates), plus saving in `worldmesh-store`, put together here) |
 | [`packages/client`](packages/client) | `@worldmesh/client`: connection, snapshots, interpolation, prediction |
 | [`packages/debug`](packages/debug) | `@worldmesh/debug`: the debug panel |
 | [`examples/hello`](examples/hello) | Tag: the smallest complete game, one plugin |

@@ -896,14 +896,16 @@ fn a_copy_is_recognised_however_many_other_actions_landed_in_between() {
     };
     b.receive(sure(1, 1000));
     b.step(1001);
-    for seq in 2..200 {
+    // Far more than the 32 deliveries a group used to remember per entity (and few enough
+    // not to bring its 100 hp to 0).
+    for seq in 2..=80 {
         b.receive(sure(seq, 1001));
     }
     b.step(1002);
-    assert_eq!(log(&b, 99).len(), 199);
+    assert_eq!(log(&b, 99).len(), 80);
     b.receive(sure(1, 1000)); // sent again: its confirmation was lost
     b.step(1003);
-    assert_eq!(log(&b, 99).len(), 199, "not applied twice");
+    assert_eq!(log(&b, 99).len(), 80, "not applied twice");
 }
 
 #[test]
@@ -1036,6 +1038,162 @@ fn a_lost_handoff_is_sent_again_and_the_entity_arrives_once() {
     assert!(
         !a.listening_entities().contains(&1),
         "stops forwarding after a while"
+    );
+}
+
+// ---- Saving ----
+
+use worldmesh_store::{Change, SavedEntity};
+
+fn saves(w: &mut GroupWorld) -> Vec<Change> {
+    w.take_saves()
+}
+
+fn hp_saved(c: &Change) -> Option<serde_json::Value> {
+    match c {
+        Change::Save(e) => e.components.get("health").cloned(),
+        Change::Remove { .. } => None,
+    }
+}
+
+#[test]
+fn a_new_saved_entity_is_written_at_once_then_only_when_it_changes() {
+    let mut w = world(1);
+    w.set_saving(Some(10));
+    spawn_at(&mut w, 99, 12.0, 10.0, false);
+    w.step(1001);
+    let first = saves(&mut w);
+    assert_eq!(first.len(), 1, "new: written at once");
+    let Change::Save(e) = &first[0] else {
+        panic!("a save")
+    };
+    assert_eq!(
+        (e.id, e.kind.as_str(), e.x, e.y, e.tick),
+        (99, "unit", 12.0, 10.0, 1001)
+    );
+    assert_eq!(hp_saved(&first[0]), Some(serde_json::json!(100)));
+    for t in 1002..=1030 {
+        w.step(t);
+        assert!(saves(&mut w).is_empty(), "unchanged: nothing to write");
+    }
+    w.receive(envelope(Address::Entity { id: 99 }, 1, 1, damage(10)));
+    let mut written = Vec::new();
+    for t in 1031..=1041 {
+        w.step(t);
+        written.extend(saves(&mut w));
+    }
+    assert_eq!(
+        written.len(),
+        1,
+        "changed: written once, on its turn within the period"
+    );
+    assert_eq!(hp_saved(&written[0]), Some(serde_json::json!(90)));
+}
+
+#[test]
+fn players_are_not_saved_whatever_their_kind() {
+    let mut w = world(1);
+    w.set_saving(Some(1));
+    spawn_at(&mut w, 1, 10.0, 10.0, true);
+    for t in 1001..1010 {
+        w.step(t);
+    }
+    assert!(saves(&mut w).is_empty());
+}
+
+#[test]
+fn a_removed_entity_is_marked_removed_if_it_was_ever_saved() {
+    let mut w = world(1);
+    w.set_saving(Some(10));
+    spawn_at(&mut w, 99, 12.0, 10.0, false);
+    w.step(1001);
+    assert_eq!(saves(&mut w).len(), 1);
+    // Ten hits of 10: a unit no player controls is removed at 0 hp.
+    for seq in 1..=10 {
+        w.receive(envelope(Address::Entity { id: 99 }, 1, seq, damage(10)));
+    }
+    w.step(1002);
+    assert!(w.entity(99).is_none());
+    assert_eq!(saves(&mut w), vec![Change::Remove { id: 99, tick: 1002 }]);
+    // One removed before it was ever saved leaves nothing behind.
+    w.set_saving(None);
+    spawn_at(&mut w, 98, 12.0, 10.0, false);
+    w.set_saving(Some(10));
+    for seq in 11..=20 {
+        w.receive(envelope(Address::Entity { id: 98 }, 1, seq, damage(10)));
+    }
+    w.step(1003);
+    assert!(w.entity(98).is_none());
+    assert!(saves(&mut w).is_empty());
+}
+
+#[test]
+fn restored_entities_come_back_exactly_and_ones_already_here_are_skipped() {
+    let (mut a, mut b) = (world(1), world(2));
+    a.set_saving(Some(10));
+    b.set_saving(Some(10));
+    spawn_at(&mut a, 99, 12.0, 10.0, false);
+    a.receive(envelope(Address::Entity { id: 99 }, 1, 1, damage(30)));
+    a.step(1001);
+    a.step(1002);
+    let mut saved: Vec<SavedEntity> = Vec::new();
+    for c in saves(&mut a).into_iter().chain(std::iter::empty()) {
+        if let Change::Save(e) = c {
+            saved.push(e);
+        }
+    }
+    // Saved when new (hp 100); the hit landed on 1002 and is written on its turn.
+    for t in 1003..=1012 {
+        a.step(t);
+        for c in saves(&mut a) {
+            if let Change::Save(e) = c {
+                saved.push(e);
+            }
+        }
+    }
+    let last = saved.last().expect("saved").clone();
+    assert_eq!(last.components.get("health"), Some(&serde_json::json!(70)));
+    assert_eq!(b.restore(vec![last.clone()], 1012), 1);
+    let back = b.entity(99).expect("brought back");
+    assert_eq!((back.x, back.y, back.player), (12.0, 10.0, false));
+    assert_eq!(back.get::<Health>(), Some(&Health(70)));
+    assert_eq!(b.restore(vec![last], 1012), 0, "already here");
+    b.step(1013);
+    assert!(
+        saves(&mut b).is_empty(),
+        "just restored: nothing new to write"
+    );
+}
+
+#[test]
+fn a_saved_entity_gets_components_its_kind_gained_and_loses_ones_the_game_dropped() {
+    let rules = rules();
+    let mut saved = SavedEntity {
+        id: 5,
+        kind: "unit".into(),
+        x: 1.5,
+        y: 2.5,
+        tick: 9,
+        components: Default::default(),
+    };
+    saved
+        .components
+        .insert("health".into(), serde_json::json!(42));
+    saved
+        .components
+        .insert("mana".into(), serde_json::json!({ "points": 3 })); // no longer in the game
+    let e = rules.from_saved(&saved).unwrap();
+    assert_eq!(e.get::<Health>(), Some(&Health(42)), "as saved");
+    assert!(
+        e.get::<Walker>().is_some() && e.get::<Log>().is_some(),
+        "from the kind's defaults"
+    );
+    let round_trip = rules.to_saved(&e, 9).unwrap();
+    assert!(!round_trip.components.contains_key("mana"));
+    saved.kind = "dragon".into();
+    assert!(
+        rules.from_saved(&saved).is_err(),
+        "a kind the game no longer has"
     );
 }
 

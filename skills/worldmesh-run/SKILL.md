@@ -1,16 +1,17 @@
 ---
 name: worldmesh-run
-description: Run, scale and troubleshoot a Worldmesh world. Use when starting the processes (orchestrator, group, spatial, gateway) with NATS, writing Docker or compose files for them, scaling groups and Spatial Layer Cells, or reading the stats and debug panel to find a problem.
+description: Run, scale and troubleshoot a Worldmesh world. Use when starting the processes (orchestrator, group, spatial, gateway) with NATS and Postgres, writing Docker or compose files for them, scaling groups and Spatial Layer Cells, saving entities across restarts, or reading the stats and debug panel to find a problem.
 ---
 
 # Running a Worldmesh world
 
-A world is NATS plus four roles, all from the game's one binary (`worldmesh::run(game)` reads the command line). Docs: https://ominousone.github.io/Worldmesh/guides/deployment/ and `/reference/configuration/`.
+A world is NATS plus four roles, all from the game's one binary (`worldmesh::run(game)` reads the command line), and Postgres if the game saves kinds (`world.saved`). Docs: https://ominousone.github.io/Worldmesh/guides/deployment/ and `/reference/configuration/`.
 
 ## Start everything
 
 ```sh
 export NATS_URL=nats://127.0.0.1:4222 TICK_HZ=10   # same in every process
+export STORE_URL=postgres://user:password@127.0.0.1/my_world   # optional: saves the saved kinds
 my-game orchestrator --groups 2 --spatial 2          # exactly one
 my-game group                                        # any number; each runs many groups
 my-game spatial                                      # any number; run spares to scale into
@@ -23,7 +24,7 @@ Players connect to `ws://host:8080/ws`; `GET /health` answers `ok`. `examples/me
 
 | Role | Options (env) |
 | --- | --- |
-| all | `--nats-url` (`NATS_URL`), `--tick-hz` (`TICK_HZ`, default 10) |
+| all (before the role) | `--nats-url` (`NATS_URL`), `--tick-hz` (`TICK_HZ`, default 10), `--store` (`STORE_URL`, Postgres URL; only groups and the orchestrator use it), `--save-every-ms` (`SAVE_EVERY_MS`, default 10000) |
 | orchestrator | `--groups` (`GROUPS`), `--spatial` (`SPATIAL`) |
 | group | `--group-id` (`GROUP_ID`, default random) |
 | spatial | `--spatial-id` (`SPATIAL_ID`, default random) |
@@ -39,6 +40,10 @@ Gateways: run as many as you need behind a load balancer (no configuration; each
 
 Groups and cells: manual for now, from the debug panel (Groups +/-, Spatial Layer Cells +/-, or type a number), which sends `{"t":"debug","set_groups":N}` / `set_spatial` to a gateway started with `--allow-debug`. More groups re-split entities (handed off live); more cells re-split the map (nothing handed off; capped by running cell processes). Watch each group's and cell's `load_pct` (share of each tick spent working) in the metrics (M): add groups or cells past about 50%.
 
+## Saving
+
+With `STORE_URL`, groups write the saved kinds to Postgres (each entity checked every `SAVE_EVERY_MS`, written if it changed; new ones and removals at once) and the orchestrator brings them back about 4 s after the world starts. One database per world; the table `worldmesh_entities` is created on first connect. A crash loses up to one save period of changes. Players aren't saved. To start fresh, `TRUNCATE worldmesh_entities` before starting (medieval: `docker compose -f examples/medieval/docker-compose.yml down -v`). Docs: `/concepts/saving/`.
+
 ## Troubleshooting
 
 | Symptom | Likely cause |
@@ -52,6 +57,11 @@ Groups and cells: manual for now, from the debug panel (Groups +/-, Spatial Laye
 | Actions applied late (+2 ticks or more) | A group is lagging (load near 100%, or fake lag left on: check the group legend), or sure deliveries are being sent again (the "Sure deliveries" chart; fake loss left on?) |
 | Some `send` actions or inputs never land | The bus is dropping messages: a process can't keep up (load near 100%), or fake loss is on. Use `send_reliable` for what must land |
 | Debug panel controls do nothing | Gateway not started with `--allow-debug` |
+| Group or orchestrator logs "can't reach the store yet" and doesn't start | Postgres not up, or wrong host, user, password or database in `STORE_URL` |
+| "saving failed: retrying" | Postgres went away or refuses writes. The world keeps running and writes wait; anything unwritten is lost if that group process stops |
+| "--store is set, but no kind is saved" | The game never calls `world.saved(kind)` |
+| Saved entities don't come back after a restart | The orchestrator had no `STORE_URL`, the kind isn't saved, it was a player, or it changed less than one save period before the crash. Look for "bringing back saved entities" in the orchestrator's log |
+| "a saved entity couldn't be brought back" | Its kind no longer exists in the game |
 
 ## Checklist for production
 
@@ -59,4 +69,5 @@ Groups and cells: manual for now, from the debug panel (Groups +/-, Spatial Laye
 - [ ] Same `TICK_HZ` and game build everywhere; host clocks synced (NTP).
 - [ ] Spare cell processes running; groups scale within existing group processes.
 - [ ] NATS monitoring on, gateway `--nats-monitor` set, metrics watched.
-- [ ] Remember: no auth and no persistence yet.
+- [ ] `STORE_URL` on groups and the orchestrator if the game saves, passed as a secret; Postgres backed up.
+- [ ] Remember: no auth yet, and players aren't saved.

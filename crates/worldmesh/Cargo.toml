@@ -23,6 +23,7 @@ worldmesh-macros = { path = "../worldmesh-macros", version = "0.1.0" }
 worldmesh-orchestrator = { path = "../worldmesh-orchestrator", version = "0.1.0" }
 worldmesh-sim = { path = "../worldmesh-sim", version = "0.1.0" }
 worldmesh-spatial = { path = "../worldmesh-spatial", version = "0.1.0" }
+worldmesh-store = { path = "../worldmesh-store", version = "0.1.0" }
 worldmesh-testing = { path = "../worldmesh-testing", version = "0.1.0" }
 
 [dev-dependencies]

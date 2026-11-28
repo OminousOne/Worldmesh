@@ -43,6 +43,7 @@ pub use worldmesh_gateway as gateway;
 pub use worldmesh_orchestrator as orchestrator;
 pub use worldmesh_sim::{component, entity, group, me, world};
 pub use worldmesh_spatial as spatial;
+pub use worldmesh_store as store;
 pub use worldmesh_testing as testing;
 
 pub use cli::{run, run_with, Cli, Role};

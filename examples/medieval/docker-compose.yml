@@ -1,9 +1,13 @@
 name: worldmesh-medieval
 
 # The medieval example's whole world: the bus, the orchestrator, Server Entity Groups, Spatial
-# Layer Cells, a gateway and the browser client. From the repository root: `make example`
-# (or `docker compose -f examples/medieval/docker-compose.yml up --build`), then open
-# http://localhost:5173
+# Layer Cells, a gateway, Postgres (where bots are saved) and the browser client. From the
+# repository root: `make example` (or `docker compose -f examples/medieval/docker-compose.yml
+# up --build`), then open http://localhost:5173
+#
+# Bots are saved: stop the world and start it again (`make down`, `make example`) and they're
+# back where they were. To delete the saved data too (and the client's installed packages,
+# reinstalled on the next start): docker compose -f examples/medieval/docker-compose.yml down -v
 #
 # Groups have no limit (each group process runs as many as asked for). More Spatial Layer
 # Cells to scale into: add `--scale spatial=4`. Another tick rate (every process must agree):
@@ -17,8 +21,11 @@ x-server: &server
     NATS_URL: nats://nats:4222
     RUST_LOG: info
     TICK_HZ: ${TICK_HZ:-10} # simulation ticks per second
+    # Where saved entities live (groups write, the orchestrator loads; others ignore it).
+    STORE_URL: postgres://worldmesh:worldmesh@postgres:5432/medieval
   depends_on:
     - nats
+    - postgres
 
 services:
   nats:
@@ -27,6 +34,17 @@ services:
     ports:
       - "4222:4222"
       - "8222:8222"
+
+  # Saved entities, in one table (look: `docker compose -f examples/medieval/docker-compose.yml
+  # exec postgres psql -U worldmesh medieval -c "select * from worldmesh_entities"`).
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: worldmesh
+      POSTGRES_PASSWORD: worldmesh
+      POSTGRES_DB: medieval
+    volumes:
+      - postgres:/var/lib/postgresql/data
 
   # Picks which groups and Spatial Layer Cells are in use (2 of each to start; change both
   # live from the debug panel) and places entities in groups.
@@ -42,14 +60,16 @@ services:
     deploy:
       replicas: 2
 
-  # Spatial Layer Cells: own areas, answer "what's near here?", build players' views.
+  # Spatial Layer Cells: own areas, build players' views, route area actions and answer
+  # spatial queries.
   spatial:
     <<: *server
     command: ["spatial"]
     deploy:
       replicas: 3
 
-  # --allow-debug lets the debug panel scale the world and add fake lag: development only.
+  # --allow-debug lets the debug panel scale the world and add fake lag or loss: development
+  # only.
   gateway:
     <<: *server
     command: ["gateway", "--listen", "0.0.0.0:8080", "--allow-debug"]
@@ -73,3 +93,4 @@ services:
 
 volumes:
   node_modules:
+  postgres:

@@ -5,6 +5,8 @@
 //! area actions through the cells, handoffs, spatial query results, confirmations of sure
 //! deliveries), but synchronously: one [`TestWorld::step`] is one tick of the whole world.
 //! [`TestWorld::lose`] makes it drop some of them, like an overloaded bus.
+//! [`TestWorld::save_to`] saves the world's saved kinds to a [`MemoryStore`], and
+//! [`TestWorld::restart`] stops every process and brings the saved entities back.
 //!
 //! ```ignore
 //! let mut w = TestWorld::new(my_world(), 2, 2); // 2 groups, 2 cells
@@ -33,6 +35,7 @@ use worldmesh_sim::group::GroupWorld;
 use worldmesh_sim::world::{Category, Rules, World};
 use worldmesh_sim::{Component, Entity, Message, Spawn};
 use worldmesh_spatial::SpatialWorld;
+use worldmesh_store::{MemoryStore, Store};
 
 /// The tick a test world starts on.
 pub const FIRST_TICK: u64 = 1000;
@@ -99,6 +102,10 @@ pub struct TestWorld {
     /// Every cell's views from the last step.
     views: Vec<SpatialViews>,
     viewers: BTreeSet<EntityId>,
+    assignment: Assignment,
+    /// Where saved kinds are saved, and how often each entity is checked (in ticks).
+    store: Option<Arc<MemoryStore>>,
+    save_every: u64,
 }
 
 impl TestWorld {
@@ -146,6 +153,9 @@ impl TestWorld {
             })
             .collect();
         Self {
+            assignment,
+            store: None,
+            save_every: worldmesh_core::time::ticks_in(10_000),
             rules,
             config,
             tick: FIRST_TICK,
@@ -169,6 +179,85 @@ impl TestWorld {
     /// inputs, handoffs) are sent again until confirmed.
     pub fn lose(&mut self, pct: u8) -> &mut Self {
         self.loss = pct.min(100);
+        self
+    }
+
+    /// Save the world's saved kinds ([`worldmesh_sim::World::saved`]) to `store`, as group
+    /// processes with `--store` do: each entity is checked every 10 s of ticks (see
+    /// [`TestWorld::save_every`]), new ones and removals right away.
+    pub fn save_to(&mut self, store: Arc<MemoryStore>) -> &mut Self {
+        self.store = Some(store);
+        let every = Some(self.save_every);
+        for g in self.groups.values_mut() {
+            g.set_saving(every);
+        }
+        self
+    }
+
+    /// Check each saved entity for changes every `ticks` ticks (instead of 10 s).
+    pub fn save_every(&mut self, ticks: u64) -> &mut Self {
+        self.save_every = ticks.max(1);
+        let every = self.store.as_ref().map(|_| self.save_every);
+        for g in self.groups.values_mut() {
+            g.set_saving(every);
+        }
+        self
+    }
+
+    /// The whole world stops and starts again, as after a crash or a deploy: groups and cells
+    /// start empty, players are gone (they would connect again), anything not yet saved is
+    /// lost, and the saved entities come back from the store, spread over the groups. Time
+    /// carries on from where it was. Needs [`TestWorld::save_to`].
+    pub fn restart(&mut self) -> &mut Self {
+        let store = self
+            .store
+            .clone()
+            .expect("restart needs a store: call save_to first");
+        let every = Some(self.save_every);
+        for (&id, g) in self.groups.iter_mut() {
+            *g = GroupWorld::new(id, self.rules.clone());
+            g.set_assignment(&self.assignment);
+            g.set_saving(every);
+        }
+        for (&id, c) in self.cells.iter_mut() {
+            *c = SpatialWorld::new(id, self.config);
+            c.set_assignment(&self.assignment);
+        }
+        self.pending.clear();
+        self.sure = Unconfirmed::default();
+        self.events.clear();
+        self.views.clear();
+        self.viewers.clear();
+        let ids: Vec<EntityId> = futures::executor::block_on(store.index())
+            .expect("the memory store lists")
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        let saved = futures::executor::block_on(store.read(ids)).expect("the memory store reads");
+        let group_ids: Vec<GroupId> = self.groups.keys().copied().collect();
+        let mut shares: BTreeMap<GroupId, Vec<_>> = BTreeMap::new();
+        for (i, s) in saved.into_iter().enumerate() {
+            shares
+                .entry(group_ids[i % group_ids.len()])
+                .or_default()
+                .push(s);
+        }
+        let tick = self.tick;
+        for (group, share) in shares {
+            self.groups
+                .get_mut(&group)
+                .expect("a group of this world")
+                .restore(share, tick);
+        }
+        // Spawned ids carry on above every saved one.
+        if let Some(top) = self
+            .groups
+            .values()
+            .flat_map(|g| g.entities().map(|e| e.id))
+            .max()
+        {
+            self.next_spawn_id = self.next_spawn_id.max(top + 1);
+        }
         self
     }
 
@@ -377,6 +466,13 @@ impl TestWorld {
             );
             sent.extend(g.take_acks().into_iter().map(|(s, a)| (s, Msg::Acks(a))));
             spawned.extend(g.take_spawns().into_iter().map(|e| (id, e)));
+            if let Some(store) = &self.store {
+                let saves = g.take_saves();
+                if !saves.is_empty() {
+                    futures::executor::block_on(store.write(saves))
+                        .expect("the memory store writes");
+                }
+            }
         }
 
         self.events.clear();
@@ -857,6 +953,94 @@ mod tests {
         let copies = w.entities().iter().filter(|(_, e)| e.id == bob).count();
         assert_eq!(copies, 1, "bob exists exactly once");
         assert_eq!(lines(&w, bob, "dmg 10 "), 100, "and got every hit once");
+    }
+
+    fn saving() -> (TestWorld, Arc<MemoryStore>, EntityId, EntityId) {
+        let (mut w, alice, _) = two_players();
+        let store = Arc::new(MemoryStore::default());
+        w.save_to(store.clone()).save_every(5);
+        let crate_id = w.spawn_in(2, Spawn::new("unit", 20.5, 12.5));
+        (w, store, alice, crate_id)
+    }
+
+    #[test]
+    fn saved_entities_come_back_after_a_restart_and_players_do_not() {
+        let (mut w, store, alice, unit) = saving();
+        w.command(alice, Command::Hit { target: unit });
+        w.run(8); // the hit lands, and the unit's next check writes it
+        assert_eq!(
+            store.entities().len(),
+            1,
+            "the unit; not alice: players aren't saved"
+        );
+        w.restart();
+        assert!(
+            w.entity(alice).is_none(),
+            "players are gone until they connect again"
+        );
+        let back = w.entity(unit).expect("brought back");
+        assert_eq!((back.x, back.y, back.player), (20.5, 12.5, false));
+        assert_eq!(back.get::<Health>(), Some(&Health(90)));
+        // It carries on: simulated, hit, saved again.
+        let carol = w.join(3);
+        w.step();
+        w.command(carol, Command::Hit { target: unit });
+        w.run(8);
+        assert_eq!(hp(&w, unit), 80);
+        let saved = store.entities();
+        assert_eq!(
+            saved[0].components.get("health"),
+            Some(&serde_json::json!(80))
+        );
+        // New entities never reuse a saved one's id.
+        w.command(carol, Command::Spawn);
+        w.run(2);
+        let ids: BTreeSet<EntityId> = w.entities().iter().map(|(_, e)| e.id).collect();
+        assert_eq!(ids.len(), w.entities().len(), "no id used twice");
+    }
+
+    #[test]
+    fn changes_not_yet_saved_are_lost_in_a_restart() {
+        let (mut w, _store, alice, unit) = saving();
+        w.run(6); // saved as new, hp 100
+        w.command(alice, Command::Hit { target: unit });
+        w.run(2); // landed, not yet written
+        assert_eq!(hp(&w, unit), 90);
+        w.restart();
+        assert_eq!(hp(&w, unit), 100, "back to what was last saved");
+    }
+
+    #[test]
+    fn a_removed_entity_stays_removed_after_a_restart() {
+        let (mut w, store, alice, unit) = saving();
+        w.run(2);
+        for _ in 0..10 {
+            w.command(alice, Command::Hit { target: unit }); // 100 hp, 10 a hit
+        }
+        w.run(4);
+        assert!(w.entity(unit).is_none());
+        assert!(store.entities().is_empty());
+        w.restart();
+        assert!(w.entities().is_empty());
+    }
+
+    #[test]
+    fn handoffs_never_let_older_data_win() {
+        let (mut w, store, alice, unit) = saving();
+        for i in 0..6 {
+            w.command(alice, Command::Hit { target: unit });
+            w.run(2);
+            w.hand_off(unit, if i % 2 == 0 { 1 } else { 2 });
+            w.run(4);
+        }
+        w.run(10);
+        assert_eq!(hp(&w, unit), 40);
+        assert_eq!(
+            store.entities()[0].components.get("health"),
+            Some(&serde_json::json!(40))
+        );
+        w.restart();
+        assert_eq!(hp(&w, unit), 40);
     }
 
     #[test]

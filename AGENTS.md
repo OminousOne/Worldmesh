@@ -13,6 +13,7 @@ https://ominousone.github.io/Worldmesh/ (machine-readable: `/llms.txt`, `/llms-f
 | `crates/worldmesh-sim` | Server Entity Groups: the game model (`world`: World, Plugin, Rules; `component`; `entity`; `me`) and simulation (`group`). `test_game` (feature `test-game`) is the library's own test fixture, not for games |
 | `crates/worldmesh-macros` | `#[derive(Component)]` and `#[derive(Message)]` |
 | `crates/worldmesh-spatial`, `-orchestrator`, `-gateway` | One crate per role; the gateway also has `snapshot` (compact client snapshots) |
+| `crates/worldmesh-store` | Saving: `SavedEntity`, the `Store` trait, `open(url)`, `PostgresStore`, `MemoryStore` (tests), and `Saver` (the background writer groups use) |
 | `crates/worldmesh-testing` | `TestWorld` |
 | `packages/client` | `@worldmesh/client` (TypeScript): connection, snapshot decoding, interpolation, prediction |
 | `packages/debug` | `@worldmesh/debug` (TypeScript): the debug panel, metrics and bus view |
@@ -25,6 +26,7 @@ https://ominousone.github.io/Worldmesh/ (machine-readable: `/llms.txt`, `/llms-f
 
 ```sh
 cargo test --workspace                 # every Rust test (library, examples)
+WORLDMESH_TEST_POSTGRES=postgres://... cargo test -p worldmesh-store   # also against a real Postgres
 cargo clippy --workspace --all-targets # must be clean
 npm install && npm test && npm run typecheck   # TypeScript packages and the example client
 npm run parity -w medieval-client      # TS movement vs Rust, bit for bit (needs cargo)
@@ -39,6 +41,7 @@ Run all of the first three before committing.
 - **The library is only the networking.** No game features in `crates/`: no health, movement, inventory or anything a game would define. A feature that only some games need belongs in an example plugin (or, later, an optional plugin crate), never in the core. What an entity gets from the library is its id, position, player flag and kind.
 - **Game code runs only in Server Entity Groups.** Cells, the orchestrator and gateways handle components and messages as ids and MessagePack bytes (the gateway also runs the world's `join` function, checks players' inputs and commands against their types, and names things for JSON clients). Keep it that way.
 - **Actions are delivered on the next tick, wherever the target is, and never applied twice.** `send` sends once; `send_reliable`, players' commands and latest inputs, and handoffs are sent again until confirmed (`worldmesh-core` `reliable.rs`); groups ignore an input older than one already applied. Anything touching delivery (`worldmesh-sim` `group.rs`: `route`, `confirm`, `resend`, `forward`, `deliver_envelopes`, `first_delivery`; the cells' `route_area`; the gateway's commands and inputs; `schedule_input`) needs a test in `group/tests.rs` or `testing.rs`, including mid-handoff and lossy-bus (`TestWorld::lose`) cases.
+- **Saved data outlives the code that wrote it.** Components are saved as JSON under their registered names (`world.rs`: `to_saved`, `from_saved`), so a renamed or changed component must still load old rows: unknown components are dropped with a warning, missing ones come from the kind's defaults, an unknown kind is an error. Every write carries its tick and the store keeps the newest (`postgres.rs` `WRITE`, `memory.rs`), which is what makes a late write from an entity's old group harmless; keep that for any new store, and run `tests::behaves` on it. Players are never saved. Changes to when groups write (`group.rs`: `check_saves`, `restore`) or to loading (the orchestrator's `Loading`) need tests in `group/tests.rs` or `testing.rs` (`TestWorld::save_to`, `restart`).
 - **The snapshot format is shared with TypeScript.** Changing `crates/worldmesh-gateway/src/snapshot.rs` means changing `packages/client/src/snapshot.ts`, then running `WORLDMESH_WRITE_FIXTURES=1 cargo test -p worldmesh-gateway fixture` and the client's tests.
 - **Protocol types mirror TypeScript types** in `packages/client/src/protocol.ts` (Rust side: `crates/worldmesh-core/src/protocol.rs`). Change both.
 - **MSRV is 1.87.** Don't use newer std APIs.
