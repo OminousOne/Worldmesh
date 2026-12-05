@@ -42,6 +42,8 @@ export type Status = 'connecting' | 'connected' | 'disconnected';
 export type ClientHandlers<V = Named, E = Named, W = Named> = {
   status?(status: Status): void;
   welcome?(welcome: Welcome<W>): void;
+  /** The world's connect function turned this connection away. The client stops reconnecting. */
+  rejected?(reason: string): void;
   /** After the snapshot is applied to `entities` (and its events went to `on` listeners). */
   snapshot?(snapshot: Snapshot<V, E>): void;
   added?(entity: Tracked<V>): void;
@@ -55,6 +57,8 @@ export type ClientHandlers<V = Named, E = Named, W = Named> = {
 export type ClientOptions<S, I, V> = {
   /** The gateway's WebSocket URL, like `ws://localhost:8080/ws`. */
   url: string;
+  /** Sent to the gateway as `?token=`, for the world's connect function to check. */
+  token?: string;
   /** Optimized (binary, only what changed) snapshots. Default true. */
   compact?: boolean;
   /** Include debug traffic (bus view, spatial queries). Default false. */
@@ -69,6 +73,12 @@ export type ClientOptions<S, I, V> = {
   /** Reconnect this long after the connection drops (ms). Default 1000. */
   reconnectMs?: number;
 };
+
+/** The gateway's URL with the token on it, for the world's connect function. */
+function withToken(url: string, token: string | undefined): string {
+  if (!token) return url;
+  return `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`;
+}
 
 /** Position at time t, linearly interpolated between the samples around it. */
 export function sampleAt(samples: Sample[], t: number): { x: number; y: number } {
@@ -173,7 +183,7 @@ export class WorldmeshClient<V = Named, E = Named, W = Named, I = unknown, C = N
   connect() {
     this.closed = false;
     this.setStatus('connecting');
-    const ws = new WebSocket(this.options.url);
+    const ws = new WebSocket(withToken(this.options.url, this.options.token));
     ws.binaryType = 'arraybuffer';
     this.socket = ws;
     ws.onopen = () => {
@@ -324,6 +334,11 @@ export class WorldmeshClient<V = Named, E = Named, W = Named, I = unknown, C = N
         this.emit('ownership', assignment);
         break;
       }
+      case 'rejected':
+        // The world said no: the gateway is closing the socket, so don't come back.
+        this.closed = true;
+        this.emit('rejected', msg.reason);
+        break;
       case 'input_ack':
         this.predictor?.onAck(msg.tick, msg.sub, msg.early_ms);
         break;

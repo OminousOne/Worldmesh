@@ -10,18 +10,25 @@
 //!   player's snapshot together from what those cells send back. A player's view can cover the
 //!   areas of several cells; the gateway merges their parts.
 //! - Joins go to the orchestrator (it picks the group); leaves go to every group.
+//! - Every connection goes through the world's connect function first (token, headers and
+//!   where it came from): it turns the connection away, or names the account, which the
+//!   world's join function then sees. A connection turned away gets `Rejected` and is closed,
+//!   before it costs a player id.
 //!
-//! The gateway runs no game code but the world's join function. Components and events pass
-//! through as bytes (decoded to JSON, by name, only for players who asked for JSON snapshots).
+//! The gateway runs no game code but the world's connect and join functions. Components and
+//! events pass through as bytes (decoded to JSON, by name, only for players who asked for
+//! JSON snapshots).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::Router;
@@ -44,7 +51,7 @@ use worldmesh_core::subjects::{
     random_gateway_id, ASSIGNMENTS, DEBUG_COMMANDS, DEBUG_REPORTS, GROUP_COMMANDS, JOINS,
     PLAYER_IDS, STATS, VIEWERS,
 };
-use worldmesh_sim::world::Rules;
+use worldmesh_sim::world::{Account, Connect, Player, Rules};
 pub mod snapshot;
 
 use worldmesh_core::views::{from_player, merge_view};
@@ -536,7 +543,11 @@ pub async fn run(
 
     let listener = tokio::net::TcpListener::bind(&options.listen).await?;
     info!(gateway = format!("{gateway_id:08x}"), listen = %options.listen, "gateway listening");
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -589,17 +600,68 @@ fn json_snapshot(
     serde_json::to_vec(&msg).unwrap_or_default()
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    Query(query): Query<BTreeMap<String, String>>,
+    ConnectInfo(from): ConnectInfo<SocketAddr>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let connect = connection(&headers, query, from.to_string());
+    match state.rules.connect(&connect) {
+        Ok(account) => ws.on_upgrade(move |socket| handle_socket(socket, state, account)),
+        Err(reason) => {
+            debug!(reason, from = %from, "the world's connect function turned a connection away");
+            ws.on_upgrade(move |socket| reject(socket, reason))
+        }
+    }
+}
+
+/// What the world's connect function sees: the request's headers (lowercase names), its query
+/// parameters, where it came from, and the token from `?token=` or an `Authorization: Bearer`
+/// header.
+fn connection(headers: &HeaderMap, query: BTreeMap<String, String>, from: String) -> Connect {
+    let headers: BTreeMap<String, String> = headers
+        .iter()
+        .filter_map(|(name, value)| {
+            Some((
+                name.as_str().to_lowercase(),
+                value.to_str().ok()?.to_string(),
+            ))
+        })
+        .collect();
+    let token = query.get("token").cloned().or_else(|| {
+        headers
+            .get("authorization")?
+            .strip_prefix("Bearer ")
+            .map(str::to_string)
+    });
+    Connect {
+        token,
+        query,
+        headers,
+        from: Some(from),
+    }
+}
+
+/// Tell a connection the world turned away why, then close it. No player id is taken and no
+/// join is published, so a rejected connection costs nothing but the handshake. Limiting how
+/// often one client may try is [issue #11](https://github.com/OminousOne/Worldmesh/issues/11).
+async fn reject(mut socket: WebSocket, reason: String) {
+    if let Ok(bytes) = serde_json::to_vec(&ServerMsg::Rejected { reason }) {
+        stats::WS_OUT.add(bytes.len());
+        let _ = socket.send(Message::Binary(bytes.into())).await;
+    }
+    let _ = socket.close().await;
 }
 
 /// Where and as what the world's join function puts a joining player, as a join request for
 /// the orchestrator.
-fn join_request(rules: &Rules, gateway: u32, id: EntityId) -> Option<JoinRequest> {
-    let spawn = rules.join(id);
+fn join_request(rules: &Rules, gateway: u32, player: &Player) -> Option<JoinRequest> {
+    let spawn = rules.join(player);
     let (kind, parts) = rules.encode_spawn(&spawn)?;
     Some(JoinRequest {
-        id,
+        id: player.id,
         gateway,
         x: spawn.x,
         y: spawn.y,
@@ -608,11 +670,12 @@ fn join_request(rules: &Rules, gateway: u32, id: EntityId) -> Option<JoinRequest
     })
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState) {
+async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
     let Some(id) = state.ids.take().await else {
         warn!("no player ids from the orchestrator for 5 s: is it running? Turning a player away");
         return;
     };
+    let player = Player::new(id, account);
     let (mut sender, mut receiver) = socket.split();
 
     let welcome = ServerMsg::Welcome {
@@ -638,7 +701,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         }
     }
 
-    let Some(join) = join_request(&state.rules, state.gateway, id) else {
+    let Some(join) = join_request(&state.rules, state.gateway, &player) else {
         warn!(id, "the world's join function gave an unknown kind, or a component that couldn't be encoded");
         return;
     };
@@ -656,7 +719,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     };
     state.clients.lock().unwrap().insert(id, client);
     bus::publish(&state.nats, JOINS.to_string(), &join).await;
-    info!(id, "player connected");
+    info!(id, account = %player.account, "player connected");
     stats::PLAYERS.fetch_add(1, Ordering::Relaxed);
 
     // Safety net: if a player vanishes (e.g. their group's process died), re-join them.
@@ -694,7 +757,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                 missing_checks = if present { 0 } else { missing_checks + 1 };
                 if missing_checks >= REJOIN_AFTER_CHECKS {
                     warn!(id, "player missing from their own view, re-joining");
-                    if let Some(join) = join_request(&state.rules, state.gateway, id) {
+                    if let Some(join) = join_request(&state.rules, state.gateway, &player) {
                         bus::publish(&state.nats, JOINS.to_string(), &join).await;
                     }
                     missing_checks = 0;
@@ -1030,11 +1093,47 @@ mod tests {
     #[test]
     fn a_join_uses_the_worlds_join_function() {
         let rules = test_game::rules();
-        let join = join_request(&rules, 1, 3).unwrap();
+        let player = Player::new(3, Account::new("ada"));
+        let join = join_request(&rules, 1, &player).unwrap();
         assert_eq!(
             (join.id, join.x, join.y, rules.kind_name(join.kind)),
             (3, 10.5, 10.5, "unit")
         );
+    }
+
+    #[test]
+    fn a_world_without_a_connect_function_lets_a_connection_in() {
+        let rules = test_game::rules();
+        let connect = connection(
+            &HeaderMap::new(),
+            BTreeMap::new(),
+            "10.0.0.1:443".to_string(),
+        );
+        assert_eq!(connect.from.as_deref(), Some("10.0.0.1:443"));
+        assert_eq!(rules.connect(&connect), Ok(Account::default()));
+    }
+
+    #[test]
+    fn a_connection_carries_its_token_from_the_url_or_the_authorization_header() {
+        let mut query = BTreeMap::new();
+        query.insert("token".to_string(), "from-the-url".to_string());
+        let in_url = connection(&HeaderMap::new(), query, "10.0.0.1:443".to_string());
+        assert_eq!(in_url.token.as_deref(), Some("from-the-url"));
+        assert_eq!(in_url.param("token"), Some("from-the-url"));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("Authorization", "Bearer from-the-header".parse().unwrap());
+        let in_header = connection(&headers, BTreeMap::new(), "10.0.0.1:443".to_string());
+        assert_eq!(in_header.token.as_deref(), Some("from-the-header"));
+        assert_eq!(
+            in_header.header("authorization"),
+            Some("Bearer from-the-header")
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert("Authorization", "Basic abc".parse().unwrap());
+        let other_scheme = connection(&headers, BTreeMap::new(), "10.0.0.1:443".to_string());
+        assert_eq!(other_scheme.token, None, "only bearer tokens");
     }
 
     #[test]

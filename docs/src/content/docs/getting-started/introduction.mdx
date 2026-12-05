@@ -33,7 +33,7 @@ Worldmesh keeps one world and splits the work two ways at once:
 | Server Entity Group | Simulates its entities every tick, delivers actions to them, hands entities to other groups | Yes: your systems and handlers |
 | Spatial Layer Cell | Keeps a copy of every entity in its area. Builds players' views, delivers events, routes actions aimed at an area, and answers spatial queries. | No |
 | Orchestrator | Decides which groups and cells are in use, who owns which area, and where new entities go | No |
-| Gateway | Holds players' WebSockets, checks their messages against your types, merges their views. Run as many as you need, down to one per player. | Only your `join` function |
+| Gateway | Holds players' WebSockets, checks their messages against your types, merges their views. Run as many as you need, down to one per player. | Only your `connect` and `join` functions |
 | NATS | The bus every process talks over: one server, or a cluster of as many as you need | No |
 
 Every role is the same binary. Your game's `main` calls `worldmesh::run(world)`, and a command-line argument picks the role.

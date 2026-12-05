@@ -45,7 +45,7 @@ A plugin registers any of these:
 | `system(stage, f)` | A **system**: code that runs for every entity, every tick |
 | `system_for::<T>(stage, f)` | A system for every entity that has a `T` |
 
-The world also says where players appear (`join`) and what every player gets when they connect (`welcome`).
+The world also says who may connect and who they are (`connect`), where players appear (`join`) and what every player gets when they connect (`welcome`).
 
 ```rust
 struct Combat;

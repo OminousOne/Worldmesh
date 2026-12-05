@@ -54,7 +54,7 @@ pub fn world() -> World {
         .plugin(bots::Bots { map: map.clone() })
         .welcome("map", &*map);
     world.join(move |player| {
-        let (x, y) = map.spawn_point(player);
+        let (x, y) = map.spawn_point(player.id);
         Spawn::new("hero", x, y)
     });
     world

@@ -54,6 +54,8 @@ Each message has a `t` field.
   "spatial_running": 3, "groups_running": 2, "group_hosts": 2,
   "binary_bus": true, "group_lag": [], "fake_loss": 0 }
 
+{ "t": "rejected", "reason": "unknown token" }
+
 { "t": "input_ack", "tick": 1234, "sub": 5, "early_ms": 42 }
 
 { "t": "stats",
@@ -64,6 +66,7 @@ Each message has a `t` field.
 
 - `welcome`: once, on connect. `schema` names the ids compact snapshots use, in id order.
 - `snapshot`: once per tick, what you can see: each entity's kind and visible components (`view`), by name. Your entity is always in it.
+- `rejected`: instead of a welcome, when the world's `connect` function turned the connection away. The gateway closes the socket after it, and `@worldmesh/client` stops reconnecting.
 - `ownership`: on connect and whenever the assignment changes.
 - `input_ack`: for each input: how many ms before its moment it reached the gateway (negative: late). Drives the prediction lead.
 - `stats`: once a second, every process's numbers.

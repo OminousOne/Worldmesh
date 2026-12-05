@@ -17,4 +17,4 @@ pub mod test_game;
 pub use component::{AnyComponent, Bundle, Component, Message, Wire};
 pub use entity::{Entity, Spawn};
 pub use me::{Incoming, Me, Nearby, Query, Timed, To};
-pub use world::{Category, Plugin, Rules, Stage, World};
+pub use world::{Account, Category, Connect, Player, Plugin, Rules, Stage, World};

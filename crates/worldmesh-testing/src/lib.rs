@@ -33,7 +33,7 @@ use worldmesh_core::views::{from_player, merge_view};
 use worldmesh_core::{codec, time};
 use worldmesh_sim::group::GroupWorld;
 use worldmesh_sim::world::{Category, Rules, World};
-use worldmesh_sim::{Component, Entity, Message, Spawn};
+use worldmesh_sim::{Account, Component, Connect, Entity, Message, Player, Spawn};
 use worldmesh_spatial::SpatialWorld;
 use worldmesh_store::{MemoryStore, Store};
 
@@ -297,13 +297,35 @@ impl TestWorld {
     /// function says, in the first group. They also start getting views (see
     /// [`TestWorld::view`]).
     pub fn join(&mut self, player: EntityId) -> EntityId {
+        self.join_as(player, Account::default())
+    }
+
+    /// Like [`TestWorld::join`], as a given account: what the world's connect function would
+    /// have returned for this connection.
+    pub fn join_as(&mut self, player: EntityId, account: impl Into<Account>) -> EntityId {
         let first = *self.groups.keys().next().expect("at least one group");
-        self.join_in(first, player)
+        self.join_in_as(first, player, account)
     }
 
     /// Like [`TestWorld::join`], in a chosen group.
     pub fn join_in(&mut self, group: GroupId, player: EntityId) -> EntityId {
-        let spawn = self.rules.join(player);
+        self.join_in_as(group, player, Account::default())
+    }
+
+    /// Whether the world's connect function lets this connection in, and as whom. Nothing
+    /// joins: this is the hook on its own.
+    pub fn connect(&self, connect: &Connect) -> Result<Account, String> {
+        self.rules.connect(connect)
+    }
+
+    /// Like [`TestWorld::join`], in a chosen group and as a given account.
+    pub fn join_in_as(
+        &mut self,
+        group: GroupId,
+        player: EntityId,
+        account: impl Into<Account>,
+    ) -> EntityId {
+        let spawn = self.rules.join(&Player::new(player, account.into()));
         let (kind, parts) = self
             .rules
             .encode_spawn(&spawn)

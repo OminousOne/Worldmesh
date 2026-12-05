@@ -27,11 +27,12 @@ type Walk = { dx: number; dy: number }; // the input
 type Commands = { tag: { target: number } };
 
 const client = new WorldmeshClient<Components, Events, {}, Walk, Commands>(
-  { url: 'ws://localhost:8080/ws' },
+  { url: 'ws://localhost:8080/ws', token: localStorage.getItem('token') ?? undefined },
   {
     welcome: (w) => console.log('I am', w.id, 'in a', w.world.width, 'tile world'),
     added: (e) => createSprite(e.state.id, e.state.kind),
     removed: (id) => destroySprite(id),
+    rejected: (reason) => showLogin(reason),
   },
 );
 client.on('tagged', ({ by, who }) => showTag(by, who));
@@ -39,6 +40,8 @@ client.connect();
 ```
 
 The type parameters, in order, are your visible components, events, welcome, input, commands and predicted state. All are optional; without them everything is `Record<string, unknown>`.
+
+`token` is sent to the gateway as `?token=`, for the world's [`connect` function](/Worldmesh/reference/world/#connections) to check. If it turns the connection away, the `rejected` handler gets the reason and the client stops reconnecting (a dropped connection still reconnects as usual).
 
 ## Draw
 

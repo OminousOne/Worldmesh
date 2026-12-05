@@ -106,6 +106,9 @@ pub enum ServerMsg {
         /// The names of the world's components, messages and kinds, in id order.
         schema: Schema,
     },
+    /// Instead of a welcome: the world's connect function turned this connection away. The
+    /// gateway closes the socket after it, and the client stops trying to reconnect.
+    Rejected { reason: String },
     /// What this player can see this tick, plus debug traffic if they asked for it.
     Snapshot {
         tick: u64,

@@ -25,6 +25,7 @@ new WorldmeshClient(
 | Option | Default | What it does |
 | --- | --- | --- |
 | `url` | required | The gateway's WebSocket URL |
+| `token` | none | Sent as `?token=`, for the world's `connect` function to check |
 | `compact` | `true` | Binary snapshots with only what changed |
 | `debug` | `false` | Include debug traffic (spatial queries, bus messages) |
 | `stats` | `false` | Every process's numbers, once a second. The debug panel turns it on. |
@@ -36,6 +37,7 @@ new WorldmeshClient(
 | --- | --- |
 | `status(status)` | `'connecting'`, `'connected'`, `'disconnected'` |
 | `welcome(welcome)` | On connect: your id, the world config, your game's welcome values, the schema |
+| `rejected(reason)` | The world's `connect` function turned this connection away. The client stops reconnecting. |
 | `snapshot(snapshot)` | Every tick, after `entities` is updated and `on` listeners ran |
 | `added(entity)`, `removed(id)` | An entity came into view, or left it |
 | `handoff(id, from, to)` | An entity moved to another group |

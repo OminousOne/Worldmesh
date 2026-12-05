@@ -15,7 +15,7 @@ Worldmesh is the networking, and none of the game. Every entity gets an id, a po
 - **Server Entity Groups**, which simulate entities wherever they stand (balanced by count, so a crowd spreads over as many groups as it takes), and hand them to each other live;
 - **Spatial Layer Cells**, which own areas of the map and keep track of every entity in them: they build players' views, route actions aimed at an area, and answer spatial queries;
 - **an orchestrator**, which decides who owns what;
-- **gateways**, which hold players' WebSockets (as many as you need, down to one per player);
+- **gateways**, which hold players' WebSockets (as many as you need, down to one per player) and turn away any connection your `connect` function rejects;
 
 all talking over [NATS](https://nats.io), one server or a cluster of many. An action sent to an entity on another machine, even one moving between servers, lands on the next tick and is never applied twice. With a Postgres store, the kinds you choose are saved as they change and come back when the world restarts.
 

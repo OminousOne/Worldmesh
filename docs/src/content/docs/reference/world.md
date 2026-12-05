@@ -16,6 +16,7 @@ let mut world = World::new(WorldConfig {
     input_substeps: 16,
 });
 world.plugin(Movement).plugin(Combat);
+world.connect(|c| check_token(c.token.as_deref()));   // optional
 world.join(|player| Spawn::new("hero", 30.5, 32.5));
 worldmesh::run(world).await
 ```
@@ -33,10 +34,39 @@ worldmesh::run(world).await
 | `system_for::<T>(stage, f)` | The same, only for entities with a `T` |
 | `kind(name, bundle)` | A kind of entity and its starting components. Calling it again with the same name adds to it. |
 | `saved(name)` | Saves entities of this kind when the world runs with a store, so they come back after a restart. Players' entities aren't saved. See [Saving and loading](/Worldmesh/concepts/saving/). |
-| `join(f)` | Where and as what a player appears: `Fn(EntityId) -> Spawn`. Required. |
+| `connect(f)` | Who may connect, and who they are: `Fn(&Connect) -> Result<Account, String>`. Optional; without it everyone is let in. |
+| `join(f)` | Where and as what a player appears: `Fn(&Player) -> Spawn`. Required. |
 | `welcome(key, value)` | Something every player gets when they connect, under `key` |
 
 Building the world panics if two components or two messages share a name, if a message is registered as more than one of command, action and event, or if there's no `join`. Components a kind uses are registered (hidden) if they aren't yet.
+
+## Connections
+
+`connect` is the only thing between the open internet and your world. The gateway runs it for every WebSocket it is offered, before the connection costs a player id:
+
+```rust
+world.connect(|c| match c.token.as_deref() {
+    Some(token) => account_for(token).ok_or_else(|| "unknown token".to_string()),
+    None => Err("no token".to_string()),
+});
+world.join(|player| match player.account.as_str() {
+    "ada" => Spawn::new("hero", 30.5, 32.5).with(Crown),
+    _ => Spawn::new("hero", 30.5, 32.5),
+});
+```
+
+| Type | What it is |
+| --- | --- |
+| `Connect` | The request, as the gateway received it: `token` (from `?token=` or an `Authorization: Bearer` header), `query`, `headers` (lowercase names), `from` (the address it came from). `param(name)` and `header(name)` read them. |
+| `Account` | Your own name for whoever connected: an account id, a player name, anything. `Account::new("ada")`, `as_str()`. |
+| `Player` | What `join` gets: `id` (the entity id they are about to have) and `account`. |
+
+- **Returning `Err(reason)`** closes the connection with `{"t": "rejected", "reason": ...}`. The client passes the reason to its `rejected` handler and stops trying to reconnect.
+- **It runs on the gateway's thread**, so keep it quick: check a signed token rather than asking a database.
+- **Browsers can't put headers on a WebSocket**, so a browser sends its token in the URL: `@worldmesh/client`'s `token` option becomes `?token=`. The `Authorization` header is there for clients that can set one.
+- **Everything in `Connect` comes from the client.** Behind a proxy, `from` is the proxy's address, so read the header it sets instead.
+- **Worldmesh keeps nothing.** The account reaches `join` and goes no further: if your game wants it on the entity, put it there (`Spawn::new(...).with(Owner(account))`). Tying a connection to a character that outlives it is [accounts and reconnect sessions](https://github.com/OminousOne/Worldmesh/issues/5).
+- **Nothing limits how often one client may try.** That's [per-player limits at the gateway](https://github.com/OminousOne/Worldmesh/issues/11).
 
 ## `Plugin`
 

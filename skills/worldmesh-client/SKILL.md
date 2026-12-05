@@ -27,11 +27,12 @@ Newtype components (`struct Health(u16)`) arrive as the inner value (`health: 80
 import { WorldmeshClient } from '@worldmesh/client';
 
 const client = new WorldmeshClient<Components, Events, Welcome, Move, Commands, State>(
-  { url: 'ws://localhost:8080/ws', prediction: rules, shouldPredict: (own) => !('dead' in own.view) },
+  { url: 'ws://localhost:8080/ws', token, prediction: rules, shouldPredict: (own) => !('dead' in own.view) },
   {
     welcome: (w) => loadMap(w.game.map),            // w.id is your entity id; w.world the config; w.schema the names
     added: (e) => createSprite(e.state.id, e.state.kind),
     removed: (id) => destroySprite(id),
+    rejected: (reason) => showLogin(reason),        // the world's connect function said no; no reconnect
   },
 );
 client.on('hit', (hit) => playHit(hit));            // every event named "hit", in order

@@ -142,8 +142,15 @@ export type Snapshot<V = Named, E = Named> = {
   streams: StreamMsg[];
 };
 
+/** Instead of a welcome: the world's connect function turned this connection away. */
+export type Rejected = {
+  t: 'rejected';
+  reason: string;
+};
+
 export type ServerMsg<V, E, W> =
   | Welcome<W>
+  | Rejected
   | Snapshot<V, E>
   | ({ t: 'ownership' } & Assignment)
   | { t: 'input_ack'; tick: number; sub: number; early_ms: number }

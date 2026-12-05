@@ -4,6 +4,7 @@
 //! let mut world = World::new(config);
 //! world.plugin(Movement).plugin(Combat).plugin(Bots)
 //!      .kind("hero", Bundle::new().with(Health(100)))
+//!      .connect(|c| check_token(c.token.as_deref()))
 //!      .join(|player| Spawn::new("hero", 32.5, 32.5));
 //! worldmesh::run(world).await
 //! ```
@@ -54,7 +55,95 @@ pub enum Stage {
 pub(crate) type System = Arc<dyn Fn(&mut Me<'_>) + Send + Sync>;
 pub(crate) type CommandHandler = Arc<dyn Fn(&mut Me<'_>, &dyn Any) + Send + Sync>;
 pub(crate) type ActionHandler = Arc<dyn Fn(&mut Me<'_>, &dyn Any, &Incoming) + Send + Sync>;
-type JoinFn = Arc<dyn Fn(EntityId) -> Spawn + Send + Sync>;
+type JoinFn = Arc<dyn Fn(&Player) -> Spawn + Send + Sync>;
+type ConnectFn = Arc<dyn Fn(&Connect) -> Result<Account, String> + Send + Sync>;
+
+/// Who connected, as the game's own name for them: an account id, a player name, whatever the
+/// game's login returns. Worldmesh carries it to [`World::join`] and keeps nothing: if the
+/// game wants it on the entity, it puts it there itself (`Spawn::with`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Account(String);
+
+impl Account {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
+    }
+
+    /// The name the game gave. Empty when the world has no connect function.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Display for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for Account {
+    fn from(name: &str) -> Self {
+        Self::new(name)
+    }
+}
+
+impl From<String> for Account {
+    fn from(name: String) -> Self {
+        Self(name)
+    }
+}
+
+/// A connection asking to join, as the gateway received it. Every field comes from the client,
+/// so check it before trusting it.
+#[derive(Debug, Default, Clone)]
+pub struct Connect {
+    /// The `token` query parameter, or the `Authorization` header's bearer token.
+    pub token: Option<String>,
+    /// Every query parameter in the URL the client opened.
+    pub query: BTreeMap<String, String>,
+    /// The request's headers, with lowercase names.
+    pub headers: BTreeMap<String, String>,
+    /// Where the connection came from, as the gateway saw it. Behind a proxy that's the
+    /// proxy's address, so read the header it sets instead.
+    pub from: Option<String>,
+}
+
+impl Connect {
+    /// A connection carrying just a token, for tests.
+    pub fn with_token(token: impl Into<String>) -> Self {
+        Self {
+            token: Some(token.into()),
+            ..Self::default()
+        }
+    }
+
+    /// A query parameter from the URL.
+    pub fn param(&self, name: &str) -> Option<&str> {
+        self.query.get(name).map(String::as_str)
+    }
+
+    /// A header, by name in any case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(&name.to_lowercase()).map(String::as_str)
+    }
+}
+
+/// A player joining: the entity id they are about to get, and who they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Player {
+    pub id: EntityId,
+    pub account: Account,
+}
+
+impl Player {
+    pub fn new(id: EntityId, account: Account) -> Self {
+        Self { id, account }
+    }
+}
 type Decode = fn(&[u8]) -> Option<Box<dyn Any + Send + Sync>>;
 type FromJson = fn(Value) -> Result<Vec<u8>, String>;
 
@@ -117,6 +206,7 @@ pub struct World {
     kinds: Vec<KindInfo>,
     systems: Vec<SystemInfo>,
     input: Option<(TypeId, FromJson)>,
+    connect: Option<ConnectFn>,
     join: Option<JoinFn>,
     welcome: serde_json::Map<String, Value>,
 }
@@ -130,6 +220,7 @@ impl World {
             kinds: Vec::new(),
             systems: Vec::new(),
             input: None,
+            connect: None,
             join: None,
             welcome: serde_json::Map::new(),
         }
@@ -337,8 +428,31 @@ impl World {
         self
     }
 
-    /// Where a player appears when they connect, and as what.
-    pub fn join(&mut self, f: impl Fn(EntityId) -> Spawn + Send + Sync + 'static) -> &mut Self {
+    /// Who may connect, and who they are. The gateway runs this for every connection, before
+    /// it takes a player id: return an [`Account`] to let them in, or `Err(reason)` to turn
+    /// them away. The reason reaches the client, which stops trying to reconnect.
+    ///
+    /// It runs on the gateway's thread, so keep it quick: check a signed token rather than
+    /// asking a database. Without a connect function every connection is let in, with an
+    /// empty account.
+    ///
+    /// ```ignore
+    /// world.connect(|c| match c.token.as_deref() {
+    ///     Some(token) => account_for(token).ok_or_else(|| "unknown token".to_string()),
+    ///     None => Err("no token".to_string()),
+    /// });
+    /// ```
+    pub fn connect(
+        &mut self,
+        f: impl Fn(&Connect) -> Result<Account, String> + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.connect = Some(Arc::new(f));
+        self
+    }
+
+    /// Where a player appears when they connect, and as what. The [`Player`] carries the id
+    /// their entity will have and the account the connect function returned.
+    pub fn join(&mut self, f: impl Fn(&Player) -> Spawn + Send + Sync + 'static) -> &mut Self {
         self.join = Some(Arc::new(f));
         self
     }
@@ -359,6 +473,7 @@ impl World {
             kinds,
             systems,
             input,
+            connect,
             join,
             welcome,
         } = self;
@@ -406,6 +521,7 @@ impl World {
             kind_ids,
             systems: staged,
             input: input.map(|(_, f)| f),
+            connect,
             join,
             welcome: Value::Object(welcome),
         })
@@ -425,6 +541,7 @@ pub struct Rules {
     kind_ids: HashMap<String, u16>,
     pub(crate) systems: [Vec<(Option<TypeId>, System)>; 3],
     input: Option<FromJson>,
+    connect: Option<ConnectFn>,
     join: JoinFn,
     welcome: Value,
 }
@@ -556,8 +673,17 @@ impl Rules {
         Ok((id, (m.from_json)(value)?))
     }
 
+    /// Whether this connection may join, and as whom. An empty account when the world has no
+    /// connect function, so a world without one lets everyone in.
+    pub fn connect(&self, connect: &Connect) -> Result<Account, String> {
+        match &self.connect {
+            Some(f) => f(connect),
+            None => Ok(Account::default()),
+        }
+    }
+
     /// Where and as what a player appears.
-    pub fn join(&self, player: EntityId) -> Spawn {
+    pub fn join(&self, player: &Player) -> Spawn {
         (self.join)(player)
     }
 
@@ -616,5 +742,84 @@ impl Rules {
             entity.put(self.decode_component(*cid, bytes)?);
         }
         Some(entity)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hero_world() -> World {
+        let mut world = World::new(WorldConfig::default());
+        world
+            .kind("hero", Bundle::new())
+            .join(|_| Spawn::new("hero", 1.5, 2.5));
+        world
+    }
+
+    #[test]
+    fn a_world_without_a_connect_function_lets_everyone_in() {
+        let rules = hero_world().build();
+        let account = rules.connect(&Connect::default()).expect("let in");
+        assert!(account.is_empty());
+    }
+
+    #[test]
+    fn a_connect_function_can_turn_a_connection_away() {
+        let mut world = hero_world();
+        world.connect(|c| match c.token.as_deref() {
+            Some("good") => Ok(Account::new("ada")),
+            Some(_) => Err("unknown token".to_string()),
+            None => Err("no token".to_string()),
+        });
+        let rules = world.build();
+        assert_eq!(
+            rules.connect(&Connect::with_token("good")),
+            Ok(Account::new("ada"))
+        );
+        assert_eq!(
+            rules.connect(&Connect::with_token("bad")),
+            Err("unknown token".to_string())
+        );
+        assert_eq!(
+            rules.connect(&Connect::default()),
+            Err("no token".to_string())
+        );
+    }
+
+    #[test]
+    fn the_id_and_account_reach_the_join_function() {
+        let mut world = World::new(WorldConfig::default());
+        world
+            .kind("hero", Bundle::new())
+            .kind("ghost", Bundle::new())
+            .join(|player| {
+                let kind = if player.account.as_str() == "ada" {
+                    "hero"
+                } else {
+                    "ghost"
+                };
+                Spawn::new(kind, player.id as f32, 2.5)
+            });
+        let rules = world.build();
+
+        let spawn = rules.join(&Player::new(7, Account::new("ada")));
+        assert_eq!((spawn.kind.as_str(), spawn.x), ("hero", 7.0));
+        let spawn = rules.join(&Player::new(8, Account::default()));
+        assert_eq!(spawn.kind.as_str(), "ghost");
+    }
+
+    #[test]
+    fn a_connect_function_reads_the_query_and_headers_by_name() {
+        let mut connect = Connect::default();
+        connect.query.insert("token".to_string(), "abc".to_string());
+        connect
+            .headers
+            .insert("authorization".to_string(), "Bearer abc".to_string());
+
+        assert_eq!(connect.param("token"), Some("abc"));
+        assert_eq!(connect.param("other"), None);
+        assert_eq!(connect.header("Authorization"), Some("Bearer abc"));
+        assert_eq!(connect.header("authorization"), Some("Bearer abc"));
     }
 }

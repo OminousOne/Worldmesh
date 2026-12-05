@@ -75,4 +75,4 @@ The number to watch is each group's and cell's **load**: the share of each tick 
 
 ## Not there yet
 
-There's no authentication (any WebSocket client can join), players aren't saved (that needs accounts), and scaling is manual. The [issues](https://github.com/OminousOne/Worldmesh/issues) track what's next.
+A world without a [`connect` function](/Worldmesh/reference/world/#connections) lets in anyone who can reach a gateway: write one before you put a gateway on the internet. Even with one, nothing limits how often a client may connect or how much it may send ([#11](https://github.com/OminousOne/Worldmesh/issues/11)), NATS takes no credentials yet, so anything that reaches the bus can publish as any process ([#12](https://github.com/OminousOne/Worldmesh/issues/12)), players' entities aren't kept across a reconnect ([#5](https://github.com/OminousOne/Worldmesh/issues/5)), and scaling is manual. The [issues](https://github.com/OminousOne/Worldmesh/issues) track what's next.

@@ -105,14 +105,16 @@ impl Plugin for TagGame {
             )
             // Player 1 starts out it.
             .join(|player| {
-                let x = 30.5 + (player % 4) as f32;
-                Spawn::new("player", x, 32.5).with(It(player == 1))
+                let id = player.id;
+                Spawn::new("player", 30.5 + (id % 4) as f32, 32.5).with(It(id == 1))
             });
     }
 }
 ```
 
-`kind` names the components an entity starts with. `join` says where a connecting player appears, and as what. It runs in the gateway; the orchestrator then picks a group for the new entity.
+`kind` names the components an entity starts with. `join` says where a connecting player appears, and as what: it gets the entity id they are about to have, and the account from `connect` if the world has one. It runs in the gateway; the orchestrator then picks a group for the new entity.
+
+Without a `connect` function, anyone who reaches the gateway joins. To check a login, add one: it sees the token and headers, and either names the account or turns the connection away. See [Connections](/Worldmesh/reference/world/#connections).
 
 ## 5. A system: walking
 

@@ -74,7 +74,8 @@ impl Plugin for TagGame {
             )
             // Player 1 starts out it.
             .join(|player| {
-                Spawn::new("player", 30.5 + (player % 4) as f32, 32.5).with(It(player == 1))
+                let id = player.id;
+                Spawn::new("player", 30.5 + (id % 4) as f32, 32.5).with(It(id == 1))
             });
     }
 }

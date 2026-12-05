@@ -38,6 +38,8 @@ fn a_sword_hit_lands_on_the_next_tick_in_another_group() {
 | --- | --- |
 | `TestWorld::new(world, groups, cells)` | Groups get ids 1, 2, and so on. Cells split the map as the orchestrator does. |
 | `join(player)`, `join_in(group, player)` | A player connects (through the world's `join`), in the first group or a chosen one |
+| `join_as(player, account)`, `join_in_as(group, player, account)` | The same, as an account: what the world's `connect` function would have returned |
+| `connect(&connect)` | Runs the world's `connect` function on its own: does it let this token in, and as whom |
 | `spawn_in(group, Spawn::new(kind, x, y))` | An entity no player controls. Returns its id. |
 | `leave(player)` | A player disconnects |
 | `input(player, sub, input)` | An input for sub-step `sub` of the next tick |

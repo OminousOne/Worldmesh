@@ -55,7 +55,8 @@ fn world() -> World {
     let mut world = World::new(WorldConfig::default());          // same in every process
     world.plugin(Movement).plugin(Combat)
         .input::<Move>()                                         // one input type per world
-        .join(|player| Spawn::new("hero", 30.5, 32.5))           // required; runs in the gateway
+        .connect(|c| account_for(c.token.as_deref()))             // optional; Result<Account, String>
+        .join(|player| Spawn::new("hero", 30.5, 32.5))           // required; player.id, player.account
         .welcome("map", &map);                                   // sent to every player on connect
     world
 }
@@ -106,6 +107,7 @@ use worldmesh::testing::TestWorld;
 let mut w = TestWorld::new(world(), 2, 2);          // 2 groups, 2 cells, no NATS
 let alice = w.join(1);                              // the world's join, first group
 let bob = w.join_in(2, 2);                          // another group
+let ada = w.join_as(3, "ada");                      // as an account; w.connect(&c) runs the hook alone
 let dummy = w.spawn_in(2, Spawn::new("hero", 10.5, 10.5));
 w.step();
 w.command(alice, UseAbility { slot: 0, target: bob }); // handled next step
