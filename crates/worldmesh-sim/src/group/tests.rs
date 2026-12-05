@@ -1091,14 +1091,36 @@ fn a_new_saved_entity_is_written_at_once_then_only_when_it_changes() {
 }
 
 #[test]
-fn players_are_not_saved_whatever_their_kind() {
+fn a_player_of_a_saved_kind_is_saved_like_any_other_entity() {
     let mut w = world(1);
     w.set_saving(Some(1));
     spawn_at(&mut w, 1, 10.0, 10.0, true);
-    for t in 1001..1010 {
+    w.step(1001);
+    let written = saves(&mut w);
+    assert_eq!(written.len(), 1, "a player's entity is written too");
+    let Change::Save(e) = &written[0] else {
+        panic!("expected a save, got {:?}", written[0]);
+    };
+    assert_eq!((e.id, e.x, e.y), (1, 10.0, 10.0));
+    for t in 1002..1010 {
         w.step(t);
+        assert!(saves(&mut w).is_empty(), "unchanged: nothing to write");
     }
-    assert!(saves(&mut w).is_empty());
+}
+
+#[test]
+fn a_restored_player_entity_is_a_players_again() {
+    let mut w = world(1);
+    let saved = SavedEntity {
+        id: 7, // below SPAWNED_ID_START: somebody's character
+        kind: "unit".into(),
+        x: 3.5,
+        y: 4.5,
+        tick: 1000,
+        components: Default::default(),
+    };
+    assert_eq!(w.restore(vec![saved], 1000), 1);
+    assert!(w.entity(7).expect("brought back").player);
 }
 
 #[test]
@@ -1132,8 +1154,10 @@ fn restored_entities_come_back_exactly_and_ones_already_here_are_skipped() {
     let (mut a, mut b) = (world(1), world(2));
     a.set_saving(Some(10));
     b.set_saving(Some(10));
-    spawn_at(&mut a, 99, 12.0, 10.0, false);
-    a.receive(envelope(Address::Entity { id: 99 }, 1, 1, damage(30)));
+    // A spawned id, as the orchestrator gives: it comes back as not a player's entity.
+    let id = worldmesh_core::protocol::SPAWNED_ID_START + 99;
+    spawn_at(&mut a, id, 12.0, 10.0, false);
+    a.receive(envelope(Address::Entity { id }, 1, 1, damage(30)));
     a.step(1001);
     a.step(1002);
     let mut saved: Vec<SavedEntity> = Vec::new();
@@ -1154,7 +1178,7 @@ fn restored_entities_come_back_exactly_and_ones_already_here_are_skipped() {
     let last = saved.last().expect("saved").clone();
     assert_eq!(last.components.get("health"), Some(&serde_json::json!(70)));
     assert_eq!(b.restore(vec![last.clone()], 1012), 1);
-    let back = b.entity(99).expect("brought back");
+    let back = b.entity(id).expect("brought back");
     assert_eq!((back.x, back.y, back.player), (12.0, 10.0, false));
     assert_eq!(back.get::<Health>(), Some(&Health(70)));
     assert_eq!(b.restore(vec![last], 1012), 0, "already here");

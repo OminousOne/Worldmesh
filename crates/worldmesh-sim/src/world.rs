@@ -22,7 +22,7 @@ use serde::Serialize;
 use serde_json::Value;
 use worldmesh_core::codec;
 use worldmesh_core::config::WorldConfig;
-use worldmesh_core::protocol::{EntityId, Part, Schema};
+use worldmesh_core::protocol::{EntityId, Part, Schema, SPAWNED_ID_START};
 use worldmesh_store::SavedEntity;
 
 use crate::component::{decode_component, AnyComponent, Bundle, Component, Message, Wire};
@@ -413,7 +413,8 @@ impl World {
 
     /// Save entities of this kind: when the world runs with a store (`--store`), each one's
     /// components and position are written as they change, and it comes back when the world
-    /// restarts. Players' entities aren't saved (yet), whatever their kind.
+    /// restarts. A player's entity counts too: it's written like any other, but a saved
+    /// player waits to be claimed rather than being placed when the world starts.
     ///
     /// The kind may be registered with [`World::kind`] before or after.
     pub fn saved(&mut self, name: &str) -> &mut Self {
@@ -625,7 +626,9 @@ impl Rules {
         let kind = self
             .kind_id(&saved.kind)
             .ok_or_else(|| format!("its kind {:?} isn't registered", saved.kind))?;
-        let mut entity = Entity::new(saved.id, saved.x, saved.y, false, kind);
+        // Ids below SPAWNED_ID_START are players': a saved one is somebody's character.
+        let player = saved.id < SPAWNED_ID_START;
+        let mut entity = Entity::new(saved.id, saved.x, saved.y, player, kind);
         for (name, value) in &saved.components {
             let decoded = self.component_names.get(name.as_str()).and_then(|&id| {
                 let bytes = codec::json_to_bytes(value)?;

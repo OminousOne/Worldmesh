@@ -36,6 +36,10 @@ pub use saver::Saver;
 /// An entity's id (the same as `worldmesh_core::protocol::EntityId`).
 pub type EntityId = u32;
 
+/// Entities a game spawns have ids from here up; players' entities have ids below it (the same
+/// as `worldmesh_core::protocol::SPAWNED_ID_START`, checked by a test in `worldmesh`).
+pub const SPAWNED_ID_START: EntityId = 1 << 31;
+
 /// A future a [`Store`] returns.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -86,7 +90,10 @@ pub trait Store: Send + Sync + 'static {
     /// ignored. At most one change per entity.
     fn write(&self, changes: Vec<Change>) -> BoxFuture<'_, Result<()>>;
 
-    /// Every saved entity that wasn't removed: (id, x, y).
+    /// Every saved entity that wasn't removed, except players': (id, x, y). This is the list
+    /// a world brings back when it starts, and nobody holds a saved player's character until
+    /// a player claims it, so players' entities (ids below [`SPAWNED_ID_START`]) are left out.
+    /// [`Store::read`] still returns them by id.
     fn index(&self) -> BoxFuture<'_, Result<Vec<(EntityId, f32, f32)>>>;
 
     /// These entities, as saved. Ones that were never saved, or were removed, are left out.
@@ -149,45 +156,63 @@ pub(crate) mod tests {
 
     /// The behaviour every store must have.
     pub async fn behaves(store: &dyn Store) {
+        // Two entities a game spawned, which a world brings back when it starts.
+        let (a, b) = (SPAWNED_ID_START, SPAWNED_ID_START + 1);
         store
             .write(vec![
-                Change::Save(saved(1, 100, 50)),
-                Change::Save(saved(2, 100, 60)),
+                Change::Save(saved(a, 100, 50)),
+                Change::Save(saved(b, 100, 60)),
             ])
             .await
             .unwrap();
         // Older than what's stored: ignored.
         store
-            .write(vec![Change::Save(saved(1, 90, 1))])
+            .write(vec![Change::Save(saved(a, 90, 1))])
             .await
             .unwrap();
-        let got = store.read(vec![1, 2, 3]).await.unwrap();
+        let got = store.read(vec![a, b, b + 1]).await.unwrap();
         let mut got: Vec<_> = got.into_iter().map(|e| (e.id, e)).collect();
         got.sort_by_key(|(id, _)| *id);
         assert_eq!(got.len(), 2);
-        assert_eq!(got[0].1, saved(1, 100, 50), "kept the newer one, exactly");
+        assert_eq!(got[0].1, saved(a, 100, 50), "kept the newer one, exactly");
+        // A player's entity is saved and reads back, but it isn't in the index: nobody holds
+        // somebody's character until they claim it.
+        store
+            .write(vec![Change::Save(saved(7, 100, 70))])
+            .await
+            .unwrap();
+        assert_eq!(store.read(vec![7]).await.unwrap(), vec![saved(7, 100, 70)]);
+        assert!(
+            store
+                .index()
+                .await
+                .unwrap()
+                .iter()
+                .all(|&(id, ..)| id >= SPAWNED_ID_START),
+            "players' entities aren't in the index"
+        );
         // Removed: gone from the index and reads; a late save from before can't bring it back.
         store
-            .write(vec![Change::Remove { id: 2, tick: 110 }])
+            .write(vec![Change::Remove { id: b, tick: 110 }])
             .await
             .unwrap();
         store
-            .write(vec![Change::Save(saved(2, 105, 61))])
+            .write(vec![Change::Save(saved(b, 105, 61))])
             .await
             .unwrap();
         let mut index = store.index().await.unwrap();
         index.sort_by_key(|(id, ..)| *id);
-        assert_eq!(index, vec![(1, 1.5, -2.25)]);
-        assert!(store.read(vec![2]).await.unwrap().is_empty());
+        assert_eq!(index, vec![(a, 1.5, -2.25)]);
+        assert!(store.read(vec![b]).await.unwrap().is_empty());
         // A newer save does (an id reused later).
         store
-            .write(vec![Change::Save(saved(2, 120, 62))])
+            .write(vec![Change::Save(saved(b, 120, 62))])
             .await
             .unwrap();
-        assert_eq!(store.read(vec![2]).await.unwrap(), vec![saved(2, 120, 62)]);
+        assert_eq!(store.read(vec![b]).await.unwrap(), vec![saved(b, 120, 62)]);
         // Removal markers are forgotten after a while.
         store
-            .write(vec![Change::Remove { id: 1, tick: 130 }])
+            .write(vec![Change::Remove { id: a, tick: 130 }])
             .await
             .unwrap();
         assert_eq!(

@@ -58,6 +58,7 @@ impl Store for MemoryStore {
             Ok(self
                 .entities()
                 .into_iter()
+                .filter(|e| e.id >= crate::SPAWNED_ID_START)
                 .map(|e| (e.id, e.x, e.y))
                 .collect())
         })

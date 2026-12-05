@@ -140,8 +140,9 @@ impl Store for PostgresStore {
                 .as_ref()
                 .expect("connected")
                 .query(
-                    "SELECT id, x, y FROM worldmesh_entities WHERE components IS NOT NULL",
-                    &[],
+                    "SELECT id, x, y FROM worldmesh_entities \
+                     WHERE components IS NOT NULL AND id >= $1",
+                    &[&i64::from(crate::SPAWNED_ID_START)],
                 )
                 .await
                 .context("listing saved entities")?;

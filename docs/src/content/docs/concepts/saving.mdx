@@ -21,9 +21,16 @@ For each entity of a saved kind, the store keeps its kind, its position and ever
 
 Some things aren't saved:
 
-- **Players' entities**, whatever their kind. Bringing a player back as their character needs to know who they are when they connect again, which comes with login ([issue #23](https://github.com/OminousOne/Worldmesh/issues/23)) and accounts ([issue #5](https://github.com/OminousOne/Worldmesh/issues/5)).
 - **Kinds you didn't mark**, like short-lived projectiles, or monsters your game respawns anyway.
 - **Worldmesh's own bookkeeping**: actions in flight, inputs not yet due, recent positions. A restored entity starts these fresh.
+
+### Players
+
+A player's entity follows the same rule as everything else: mark its kind and it's written as it changes. Whether players persist is your game's decision, not Worldmesh's.
+
+It isn't brought back when the world starts, though. A character with nobody connected to it is nobody's, so saved players wait in the table to be claimed rather than standing in the world: they're left out of the list the orchestrator places, and `Store::read` still returns them by id.
+
+Claiming one is [accounts and reconnect sessions](https://github.com/OminousOne/Worldmesh/issues/5): a connection names an account (your [`connect` function](/Worldmesh/reference/world/#connections)), and an account is what a character can be found by. Until that lands the rows are keyed by entity id, which a later player can be given again, so don't build on them yet.
 
 ## Run with a store
 
@@ -52,7 +59,7 @@ Each write carries the tick it was made on, and the store ignores a write older 
 
 ## When the world starts
 
-1. The orchestrator reads the list of saved entities. New entities never get the id of a saved one: spawns wait for the list, which takes milliseconds.
+1. The orchestrator reads the list of saved entities, which leaves out players' (see [Players](#players)). New entities never get the id of a saved one: spawns wait for the list, which takes milliseconds.
 2. It waits about 4 seconds, until it has heard from every group, so it knows which entities are already in the world.
 3. It places the saved entities that aren't, the way it places everyone: [neighbors together, the same number per group](/Worldmesh/concepts/scaling/#changing-the-number-of-groups).
 4. Each group reads its share from the store and simulates it from the next tick. The orchestrator asks again for any that don't show up in a group's heartbeats within 5 seconds.

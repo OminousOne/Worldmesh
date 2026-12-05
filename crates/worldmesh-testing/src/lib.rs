@@ -986,19 +986,24 @@ mod tests {
     }
 
     #[test]
-    fn saved_entities_come_back_after_a_restart_and_players_do_not() {
+    fn saved_entities_come_back_after_a_restart_and_players_wait_to_be_claimed() {
         let (mut w, store, alice, unit) = saving();
         w.command(alice, Command::Hit { target: unit });
         w.run(8); // the hit lands, and the unit's next check writes it
-        assert_eq!(
-            store.entities().len(),
-            1,
-            "the unit; not alice: players aren't saved"
+        let saved: BTreeSet<EntityId> = store.entities().iter().map(|e| e.id).collect();
+        assert!(saved.contains(&unit), "the unit");
+        assert!(
+            saved.contains(&alice),
+            "and alice: her kind is saved, so she is, like any other entity"
         );
         w.restart();
         assert!(
             w.entity(alice).is_none(),
             "players are gone until they connect again"
+        );
+        assert!(
+            store.entities().iter().any(|e| e.id == alice),
+            "her character is still saved, waiting for whoever claims it"
         );
         let back = w.entity(unit).expect("brought back");
         assert_eq!((back.x, back.y, back.player), (20.5, 12.5, false));
@@ -1010,10 +1015,8 @@ mod tests {
         w.run(8);
         assert_eq!(hp(&w, unit), 80);
         let saved = store.entities();
-        assert_eq!(
-            saved[0].components.get("health"),
-            Some(&serde_json::json!(80))
-        );
+        let row = saved.iter().find(|e| e.id == unit).expect("the unit's row");
+        assert_eq!(row.components.get("health"), Some(&serde_json::json!(80)));
         // New entities never reuse a saved one's id.
         w.command(carol, Command::Spawn);
         w.run(2);
@@ -1041,9 +1044,15 @@ mod tests {
         }
         w.run(4);
         assert!(w.entity(unit).is_none());
-        assert!(store.entities().is_empty());
+        assert!(
+            store.entities().iter().all(|e| e.id != unit),
+            "the unit's row is gone; the players' are still there"
+        );
         w.restart();
-        assert!(w.entities().is_empty());
+        assert!(
+            w.entities().is_empty(),
+            "nothing to bring back: the unit was removed, and players are claimed, not placed"
+        );
     }
 
     #[test]
@@ -1057,10 +1066,9 @@ mod tests {
         }
         w.run(10);
         assert_eq!(hp(&w, unit), 40);
-        assert_eq!(
-            store.entities()[0].components.get("health"),
-            Some(&serde_json::json!(40))
-        );
+        let saved = store.entities();
+        let row = saved.iter().find(|e| e.id == unit).expect("the unit's row");
+        assert_eq!(row.components.get("health"), Some(&serde_json::json!(40)));
         w.restart();
         assert_eq!(hp(&w, unit), 40);
     }

@@ -333,7 +333,8 @@ impl GroupWorld {
     }
 
     /// Queue a save for each entity of a saved kind that's due a check and changed since it
-    /// was last saved. Players aren't saved.
+    /// was last saved. A player's entity counts: whether players are saved is the game's
+    /// choice, made by marking their kind `saved()`, like any other kind.
     fn check_saves(&mut self, tick: u64) {
         let Some(every) = self.save_every else {
             return;
@@ -343,7 +344,7 @@ impl GroupWorld {
         }
         let rules = self.rules.clone();
         for (&id, r) in self.entities.iter_mut() {
-            if r.entity.player || !rules.kind_saved(r.entity.kind) {
+            if !rules.kind_saved(r.entity.kind) {
                 continue;
             }
             // Never saved: now. Otherwise once a period, each entity on its own tick.

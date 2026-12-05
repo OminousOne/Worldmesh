@@ -173,7 +173,8 @@ pub fn world() -> World {
                 .with(Walker::default())
                 .with(Log::default()),
         )
-        // Saved when the world has a store (players' units aren't: players aren't saved).
+        // Saved when the world has a store: players' units too, like any other entity of
+        // a saved kind.
         .saved("unit")
         .join(|_player| Spawn::new("unit", 10.5, 10.5));
     w

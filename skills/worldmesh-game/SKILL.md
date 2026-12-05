@@ -70,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
 Components and messages derive `Component` / `Message` plus `Serialize, Deserialize, Clone`. Names default to snake_case of the type; `#[worldmesh(name = "...")]` overrides. Two components or messages can't share a name (the world panics when built).
 
 - `kind(name, bundle)` again with an existing name **adds** components to that kind, so each plugin contributes its own components to shared kinds ("hero", "bot").
-- `saved(name)` makes a kind survive restarts when the world runs with a store (`--store`/`STORE_URL`): its entities' components are saved as JSON by name and loaded back with your current types. Players' entities are never saved. Mark things that should persist (chests, buildings, named NPCs), not throwaway ones (projectiles, respawning monsters).
+- `saved(name)` makes a kind survive restarts when the world runs with a store (`--store`/`STORE_URL`): its entities' components are saved as JSON by name and loaded back with your current types. Players' entities are saved too if you mark their kind, but a saved player waits to be claimed (#5) instead of being placed when the world starts. Mark things that should persist (chests, buildings, named NPCs), not throwaway ones (projectiles, respawning monsters).
 - A message is exactly one of command, action or event. Commands and actions can have **any number of handlers**, across plugins, run in registration order (stopping if one despawns the entity).
 - Systems run in stages: `Stage::First` (decide, AI), `Stage::Update` (do, movement), `Stage::Last` (clean up, respawn, spatial queries). Each stage runs across all entities before the next. Commands and actions are handled before `First`.
 

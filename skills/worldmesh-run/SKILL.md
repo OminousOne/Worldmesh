@@ -42,7 +42,7 @@ Groups and cells: manual for now, from the debug panel (Groups +/-, Spatial Laye
 
 ## Saving
 
-With `STORE_URL`, groups write the saved kinds to Postgres (each entity checked every `SAVE_EVERY_MS`, written if it changed; new ones and removals at once) and the orchestrator brings them back about 4 s after the world starts. One database per world; the table `worldmesh_entities` is created on first connect. A crash loses up to one save period of changes. Players aren't saved. To start fresh, `TRUNCATE worldmesh_entities` before starting (medieval: `docker compose -f examples/medieval/docker-compose.yml down -v`). Docs: `/concepts/saving/`.
+With `STORE_URL`, groups write the saved kinds to Postgres (each entity checked every `SAVE_EVERY_MS`, written if it changed; new ones and removals at once) and the orchestrator brings them back about 4 s after the world starts. One database per world; the table `worldmesh_entities` is created on first connect. A crash loses up to one save period of changes. Players' entities are saved if their kind is, but they aren't placed when the world starts: they wait to be claimed (#5). To start fresh, `TRUNCATE worldmesh_entities` before starting (medieval: `docker compose -f examples/medieval/docker-compose.yml down -v`). Docs: `/concepts/saving/`.
 
 ## Troubleshooting
 
@@ -70,4 +70,4 @@ With `STORE_URL`, groups write the saved kinds to Postgres (each entity checked 
 - [ ] Spare cell processes running; groups scale within existing group processes.
 - [ ] NATS monitoring on, gateway `--nats-monitor` set, metrics watched.
 - [ ] `STORE_URL` on groups and the orchestrator if the game saves, passed as a secret; Postgres backed up.
-- [ ] Remember: no auth yet, and players aren't saved.
+- [ ] Remember: auth is the world's `connect` function (none means anyone joins), and saved players aren't brought back yet.
