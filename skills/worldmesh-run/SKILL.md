@@ -70,4 +70,4 @@ With `STORE_URL`, groups write the saved kinds to Postgres (each entity checked 
 - [ ] Spare cell processes running; groups scale within existing group processes.
 - [ ] NATS monitoring on, gateway `--nats-monitor` set, metrics watched.
 - [ ] `STORE_URL` on groups and the orchestrator if the game saves, passed as a secret; Postgres backed up.
-- [ ] Remember: auth is the world's `connect` function (none means anyone joins), and saved players aren't brought back yet.
+- [ ] Remember: auth is the world's `connect` function (none means anyone joins), players with an account keep their entity for `LEAVE_AFTER_MS` after a drop (route reconnects to the same gateway), and saved players aren't brought back yet.

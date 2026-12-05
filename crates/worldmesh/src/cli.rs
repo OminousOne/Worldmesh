@@ -88,6 +88,11 @@ pub enum Role {
         /// only.
         #[arg(long, env = "ALLOW_DEBUG")]
         allow_debug: bool,
+        /// How long a player's entity stays in the world after their connection drops, for
+        /// them to come back to. Only for worlds whose connect function names an account:
+        /// without one, players leave as soon as their socket closes.
+        #[arg(long, env = "LEAVE_AFTER_MS", default_value = "30000")]
+        leave_after_ms: u64,
     },
     /// Run the orchestrator: picks the groups and Spatial Layer Cells in use and places entities.
     Orchestrator {
@@ -146,6 +151,7 @@ pub async fn run_with(world: World, cli: Cli) -> Result<()> {
             listen,
             nats_monitor,
             allow_debug,
+            leave_after_ms,
         } => {
             gateway::run(
                 nats,
@@ -154,6 +160,7 @@ pub async fn run_with(world: World, cli: Cli) -> Result<()> {
                     listen,
                     nats_monitor,
                     allow_debug,
+                    leave_after: Duration::from_millis(leave_after_ms),
                 },
             )
             .await

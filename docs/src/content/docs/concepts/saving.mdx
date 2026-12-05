@@ -30,7 +30,7 @@ A player's entity follows the same rule as everything else: mark its kind and it
 
 It isn't brought back when the world starts, though. A character with nobody connected to it is nobody's, so saved players wait in the table to be claimed rather than standing in the world: they're left out of the list the orchestrator places, and `Store::read` still returns them by id.
 
-Claiming one is [accounts and reconnect sessions](https://github.com/OminousOne/Worldmesh/issues/5): a connection names an account (your [`connect` function](/Worldmesh/reference/world/#connections)), and an account is what a character can be found by. Until that lands the rows are keyed by entity id, which a later player can be given again, so don't build on them yet.
+A player who drops and comes back within their [session's](/Worldmesh/reference/world/#sessions) grace period never touches the store: their entity was still in the world. The saved row matters after that, and finding a character by account is [issue #39](https://github.com/OminousOne/Worldmesh/issues/39). Until it lands the rows are keyed by entity id, which a later player can be given again, so don't build on them yet.
 
 ## Run with a store
 

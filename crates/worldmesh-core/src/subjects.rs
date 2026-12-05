@@ -16,6 +16,10 @@ pub const JOINS: &str = "control.joins";
 pub const PLAYER_IDS: &str = "control.player_ids";
 /// Groups -> orchestrator: the game spawned entities (the orchestrator gives ids, picks groups).
 pub const SPAWNS: &str = "control.spawns";
+
+/// Gateway -> every gateway: an account is playing on the gateway that published it, so any
+/// other gateway holding that account's session lets it go.
+pub const PLAYERS_BACK: &str = "gateway.all.back";
 /// Orchestrator or gateway -> groups: spawn, release, leave.
 pub const GROUP_COMMANDS: &str = "control.groups";
 /// Orchestrator -> group processes: start or stop groups (a process can run any number).

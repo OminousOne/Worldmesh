@@ -68,6 +68,21 @@ world.join(|player| match player.account.as_str() {
 - **Worldmesh keeps nothing.** The account reaches `join` and goes no further: if your game wants it on the entity, put it there (`Spawn::new(...).with(Owner(account))`). Tying a connection to a character that outlives it is [accounts and reconnect sessions](https://github.com/OminousOne/Worldmesh/issues/5).
 - **Nothing limits how often one client may try.** That's [per-player limits at the gateway](https://github.com/OminousOne/Worldmesh/issues/11).
 
+### Sessions
+
+An account is more than a name for a connection: it gives the player a session, so a dropped connection doesn't cost them their character.
+
+- **Their entity stays** when the socket closes, where they left it, in the same group, for `--leave-after-ms` (30 s by default).
+- **Coming back takes it over**: the same entity id, no second `join`, and their view picks up where it was. The client reconnects on its own, so a player who loses their network for a few seconds carries on.
+- **A second connection as the same account takes the character over** and the older connection is closed. One account plays one entity.
+- **If nobody comes back**, the entity leaves when the grace period runs out, exactly as a disconnect used to work. Its row stays in the store if its kind is [saved](/Worldmesh/concepts/saving/#players).
+- **Players without an account** (a world with no `connect` function) have no session and leave as soon as their socket closes, whatever `--leave-after-ms` says.
+
+Two limits worth knowing:
+
+- **A session lives on the gateway that holds it**, so coming back has to reach that gateway: route a player's reconnects to the same one (how most load balancers treat WebSockets). A player who lands on another gateway gets a new entity, and the old gateway drops their session and its entity at once, so no body is left standing. Resuming across gateways is [issue #38](https://github.com/OminousOne/Worldmesh/issues/38).
+- **The last input stays in force.** Nothing tells your game that a player went away, so an entity that was walking keeps walking. Hooks for that are [issue #20](https://github.com/OminousOne/Worldmesh/issues/20).
+
 ## `Plugin`
 
 ```rust

@@ -364,6 +364,22 @@ pub struct DebugCommand {
     pub set_loss: Option<u8>,
 }
 
+/// Gateway -> every gateway: this account is playing here now, as entity `id`. A gateway
+/// holding the same account's session lets it go without removing its entity, so a player who
+/// comes back on another gateway leaves no body standing on this one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerBack {
+    pub account: String,
+    pub id: EntityId,
+    /// The gateway they're on now (which ignores its own message).
+    pub gateway: u32,
+    /// When that connection started (world ms). A gateway whose session for this account
+    /// started later keeps it: the player has come back here since, and this is news about a
+    /// connection they have already left.
+    #[serde(default)]
+    pub at_ms: u64,
+}
+
 /// Gateway -> orchestrator: a player connected. Where they appear and as what come from the
 /// world's join function.
 #[derive(Debug, Clone, Serialize, Deserialize)]

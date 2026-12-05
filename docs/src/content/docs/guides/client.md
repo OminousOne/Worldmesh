@@ -43,6 +43,8 @@ The type parameters, in order, are your visible components, events, welcome, inp
 
 `token` is sent to the gateway as `?token=`, for the world's [`connect` function](/Worldmesh/reference/world/#connections) to check. If it turns the connection away, the `rejected` handler gets the reason and the client stops reconnecting (a dropped connection still reconnects as usual).
 
+If the world names an account for the connection, reconnecting within the grace period takes the player's own entity back, with the same id and position: see [sessions](/Worldmesh/reference/world/#sessions). Send the same token each time, and expect a fresh `welcome` on every reconnect.
+
 ## Draw
 
 Every frame:

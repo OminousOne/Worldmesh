@@ -65,6 +65,7 @@ Never pass `--allow-debug` to a public gateway. It lets any connected player res
 - **Network**: groups and cells only talk to NATS, and groups and the orchestrator to Postgres if the world saves. Only gateways need to be reachable from outside.
 - **Secrets**: `STORE_URL` holds the database password. Pass it as a secret, not in a committed file.
 - **Health**: gateways answer `GET /health` with `ok`.
+- **Routing**: a player's [session](/Worldmesh/reference/world/#sessions) lives on the gateway that holds it, so send a player's reconnects back to the same gateway (sticky WebSocket routing). Landing elsewhere costs them their character, not their place in the world. A gateway that stops takes its sessions with it: its players' entities are removed 3 seconds later, grace period or not.
 - **Logs**: `RUST_LOG=info`, the default, logs registrations, assignments, handoffs and warnings. `RUST_LOG=worldmesh=debug` adds per-tick detail.
 
 ## What to watch

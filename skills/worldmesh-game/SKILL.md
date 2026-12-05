@@ -56,6 +56,8 @@ fn world() -> World {
     world.plugin(Movement).plugin(Combat)
         .input::<Move>()                                         // one input type per world
         .connect(|c| account_for(c.token.as_deref()))             // optional; Result<Account, String>
+                                                                 // a named account gets a session:
+                                                                 // a dropped player comes back to it
         .join(|player| Spawn::new("hero", 30.5, 32.5))           // required; player.id, player.account
         .welcome("map", &map);                                   // sent to every player on connect
     world

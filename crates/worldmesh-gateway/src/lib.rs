@@ -14,6 +14,11 @@
 //!   where it came from): it turns the connection away, or names the account, which the
 //!   world's join function then sees. A connection turned away gets `Rejected` and is closed,
 //!   before it costs a player id.
+//! - A named account also gets a session: when the socket closes, the player's entity stays
+//!   in the world for `leave_after`, and a connection with the same account takes it back,
+//!   with the same entity id, in the same group, without joining again. The grace period runs
+//!   out and the entity leaves; a player who comes back on another gateway gets a new entity
+//!   and this one lets its session go at once (`PlayerBack`).
 //!
 //! The gateway runs no game code but the world's connect and join functions. Components and
 //! events pass through as bytes (decoded to JSON, by name, only for players who asked for
@@ -41,15 +46,15 @@ use crate::snapshot::Encoder;
 use worldmesh_core::config::WorldConfig;
 use worldmesh_core::protocol::{
     AckTo, Acks, Address, Assignment, ClientMsg, DebugCommand, DebugReport, EntityId, GroupCommand,
-    GroupCommandKind, JoinRequest, Kind, PlayerIdRequest, PlayerIds, ProcessStats, SenseDebug,
-    ServerMsg, SnapshotEntity, SpatialViews, StreamKind, StreamMsg, ViewEntity, Viewer, Viewers,
-    WireEvent,
+    GroupCommandKind, JoinRequest, Kind, PlayerBack, PlayerIdRequest, PlayerIds, ProcessStats,
+    SenseDebug, ServerMsg, SnapshotEntity, SpatialViews, StreamKind, StreamMsg, ViewEntity, Viewer,
+    Viewers, WireEvent,
 };
 use worldmesh_core::reliable::{Target, Unconfirmed};
 use worldmesh_core::subjects::{
     entity_subject, gateway_acks_subject, gateway_ids_subject, gateway_views_subject,
     random_gateway_id, ASSIGNMENTS, DEBUG_COMMANDS, DEBUG_REPORTS, GROUP_COMMANDS, JOINS,
-    PLAYER_IDS, STATS, VIEWERS,
+    PLAYERS_BACK, PLAYER_IDS, STATS, VIEWERS,
 };
 use worldmesh_sim::world::{Account, Connect, Player, Rules};
 pub mod snapshot;
@@ -139,6 +144,10 @@ pub struct GatewayOptions {
     /// Accept debug panel commands (scaling, fake lag, bus encoding) from any connected
     /// player. For development only.
     pub allow_debug: bool,
+    /// How long a player's entity stays in the world after their socket closes, for them to
+    /// come back to (worlds whose connect function names an account: see [`Sessions`]).
+    /// Players without an account leave at once, whatever this says.
+    pub leave_after: Duration,
 }
 
 impl Default for GatewayOptions {
@@ -147,6 +156,7 @@ impl Default for GatewayOptions {
             listen: "0.0.0.0:8080".into(),
             nats_monitor: None,
             allow_debug: false,
+            leave_after: Duration::from_secs(30),
         }
     }
 }
@@ -165,6 +175,139 @@ struct Client {
     encoder: Encoder,
 }
 
+/// Players the world named an account for: which entity each account plays, and whether its
+/// connection is still open. A session outlives the socket by `leave_after`, so a player who
+/// drops comes back to the same entity, where it stands, without joining again. Players
+/// without an account (a world with no connect function) have no session: they leave at once.
+#[derive(Default)]
+struct Sessions {
+    by_account: BTreeMap<String, Session>,
+    /// Numbers connections, so a session always names the one that owns it.
+    connections: u64,
+}
+
+/// Which connection owns a session. Only its owner may put a session away: an older
+/// connection's cleanup must not touch a session somebody else is playing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConnId(u64);
+
+struct Session {
+    id: EntityId,
+    /// Where their view was centred, so a connection taking over looks in the right place.
+    at: (f32, f32),
+    /// When their socket closed. None while they're connected.
+    away_since: Option<Instant>,
+    /// The connection playing it.
+    owner: ConnId,
+    /// When that connection took it over (world ms), so a message about an older one of this
+    /// account's connections elsewhere can't take this one away.
+    since_ms: u64,
+    /// Closes the owning connection when another one takes the session over.
+    kick: Arc<Notify>,
+}
+
+/// A session a new connection took over.
+struct Taken {
+    id: EntityId,
+    at: (f32, f32),
+    /// Set when somebody was still connected as this account: that connection is closed.
+    kick: Option<Arc<Notify>>,
+}
+
+impl Sessions {
+    /// A number for a new connection, which then owns any session it claims or starts.
+    fn connection(&mut self) -> ConnId {
+        self.connections += 1;
+        ConnId(self.connections)
+    }
+
+    /// Take over this account's session, if it has one: the new connection plays the same
+    /// entity, where it stands, and owns the session from now on.
+    fn claim(&mut self, account: &str, conn: ConnId, kick: Arc<Notify>) -> Option<Taken> {
+        let session = self.by_account.get_mut(account)?;
+        let taken = Taken {
+            id: session.id,
+            at: session.at,
+            kick: session.away_since.is_none().then(|| session.kick.clone()),
+        };
+        session.away_since = None;
+        session.owner = conn;
+        session.since_ms = time::world_ms();
+        session.kick = kick;
+        Some(taken)
+    }
+
+    /// This account is playing `id` here, from now on.
+    fn start(
+        &mut self,
+        account: String,
+        conn: ConnId,
+        id: EntityId,
+        at: (f32, f32),
+        kick: Arc<Notify>,
+    ) {
+        self.by_account.insert(
+            account,
+            Session {
+                id,
+                at,
+                away_since: None,
+                owner: conn,
+                since_ms: time::world_ms(),
+                kick,
+            },
+        );
+    }
+
+    /// Their socket closed: the entity waits for them. Only the connection that owns the
+    /// session may do this: once another has taken the account over, that one is playing the
+    /// entity and this does nothing.
+    fn away(&mut self, account: &str, conn: ConnId, at: (f32, f32), now: Instant) {
+        if let Some(session) = self.by_account.get_mut(account) {
+            if session.owner == conn {
+                session.at = at;
+                session.away_since = Some(now);
+            }
+        }
+    }
+
+    /// The entities of sessions whose grace has run out: they leave now.
+    fn expired(&mut self, now: Instant, after: Duration) -> Vec<EntityId> {
+        let gone: Vec<(String, EntityId)> = self
+            .by_account
+            .iter()
+            .filter(|(_, s)| {
+                s.away_since
+                    .is_some_and(|since| now.duration_since(since) >= after)
+            })
+            .map(|(account, s)| (account.clone(), s.id))
+            .collect();
+        for (account, _) in &gone {
+            self.by_account.remove(account);
+        }
+        gone.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// This account started playing on another gateway at `at_ms`. Its session here goes, and
+    /// so does the entity it was holding: the player has a new one over there. The connection,
+    /// if one is still open, is closed.
+    ///
+    /// A session that started here after that message was sent is left alone: the player had
+    /// already come back, and this is news about a connection they have since left.
+    fn gone_elsewhere(
+        &mut self,
+        account: &str,
+        at_ms: u64,
+    ) -> Option<(EntityId, Option<Arc<Notify>>)> {
+        if self.by_account.get(account)?.since_ms > at_ms {
+            return None;
+        }
+        let session = self.by_account.remove(account)?;
+        let kick = session.away_since.is_none().then_some(session.kick);
+        Some((session.id, kick))
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     nats: async_nats::Client,
@@ -181,6 +324,8 @@ struct AppState {
     clients: Arc<Mutex<BTreeMap<EntityId, Client>>>,
     /// Players' commands, and each player's latest input, until their group confirms them.
     sure: Arc<Mutex<Unconfirmed>>,
+    /// Accounts' sessions: entities waiting for a player to come back.
+    sessions: Arc<Mutex<Sessions>>,
 }
 
 /// A gateway process.
@@ -523,6 +668,59 @@ pub async fn run(
         });
     }
 
+    // Accounts' sessions: each entity waits `leave_after` for its player to come back. A
+    // session that runs out means the entity leaves, as if the player had just disconnected.
+    let sessions: Arc<Mutex<Sessions>> = Arc::default();
+    {
+        let (sessions, nats, sure, leave_after) = (
+            sessions.clone(),
+            nats.clone(),
+            sure.clone(),
+            options.leave_after,
+        );
+        tokio::spawn(async move {
+            let mut every_second = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                every_second.tick().await;
+                let gone = sessions
+                    .lock()
+                    .unwrap()
+                    .expired(Instant::now(), leave_after);
+                for id in gone {
+                    info!(id, "a player didn't come back: their entity leaves");
+                    leave(&nats, &sure, id).await;
+                }
+            }
+        });
+    }
+    // A player who came back on another gateway: let their session here go, and the entity it
+    // was holding with it, since they have a new one over there.
+    {
+        let mut back = bus::subscribe::<PlayerBack>(&nats, PLAYERS_BACK).await?;
+        let (sessions, nats, sure) = (sessions.clone(), nats.clone(), sure.clone());
+        tokio::spawn(async move {
+            while let Some(msg) = back.recv().await {
+                if msg.gateway == gateway_id {
+                    continue;
+                }
+                let gone = sessions
+                    .lock()
+                    .unwrap()
+                    .gone_elsewhere(&msg.account, msg.at_ms);
+                let Some((id, kick)) = gone else { continue };
+                if let Some(kick) = kick {
+                    kick.notify_one();
+                }
+                info!(
+                    id,
+                    now = msg.id,
+                    "a player is on another gateway now: their entity here leaves"
+                );
+                leave(&nats, &sure, id).await;
+            }
+        });
+    }
+
     let state = AppState {
         nats,
         rules,
@@ -534,6 +732,7 @@ pub async fn run(
         ownership,
         clients,
         sure,
+        sessions: sessions.clone(),
     };
 
     let app = Router::new()
@@ -644,6 +843,18 @@ fn connection(headers: &HeaderMap, query: BTreeMap<String, String>, from: String
     }
 }
 
+/// A player's entity leaves the world. Nobody will confirm their commands or input either.
+async fn leave(nats: &async_nats::Client, sure: &Arc<Mutex<Unconfirmed>>, id: EntityId) {
+    sure.lock()
+        .unwrap()
+        .retain(|env| env.to != Address::Entity { id });
+    let leave = GroupCommand {
+        to: None,
+        kind: GroupCommandKind::Leave { id },
+    };
+    bus::publish(nats, GROUP_COMMANDS.to_string(), &leave).await;
+}
+
 /// Tell a connection the world turned away why, then close it. No player id is taken and no
 /// join is published, so a rejected connection costs nothing but the handshake. Limiting how
 /// often one client may try is [issue #11](https://github.com/OminousOne/Worldmesh/issues/11).
@@ -671,9 +882,31 @@ fn join_request(rules: &Rules, gateway: u32, player: &Player) -> Option<JoinRequ
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
-    let Some(id) = state.ids.take().await else {
-        warn!("no player ids from the orchestrator for 5 s: is it running? Turning a player away");
-        return;
+    // Only a named account has a session to come back to.
+    let session = (!account.is_empty()).then(|| account.to_string());
+    let kick = Arc::new(Notify::new());
+    let conn = state.sessions.lock().unwrap().connection();
+    let taken = session
+        .as_ref()
+        .and_then(|a| state.sessions.lock().unwrap().claim(a, conn, kick.clone()));
+    if let Some(Taken {
+        kick: Some(old), ..
+    }) = &taken
+    {
+        // Somebody is connected as this account already: the new connection takes their place.
+        old.notify_one();
+    }
+    let id = match &taken {
+        Some(taken) => taken.id,
+        None => {
+            let Some(id) = state.ids.take().await else {
+                warn!(
+                    "no player ids from the orchestrator for 5 s: is it running? Turning a player away"
+                );
+                return;
+            };
+            id
+        }
     };
     let player = Player::new(id, account);
     let (mut sender, mut receiver) = socket.split();
@@ -701,16 +934,28 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
         }
     }
 
-    let Some(join) = join_request(&state.rules, state.gateway, &player) else {
-        warn!(id, "the world's join function gave an unknown kind, or a component that couldn't be encoded");
-        return;
+    let join = match &taken {
+        // Their entity is still in the world, where they left it: nothing to join.
+        Some(_) => None,
+        None => match join_request(&state.rules, state.gateway, &player) {
+            Some(join) => Some(join),
+            None => {
+                warn!(id, "the world's join function gave an unknown kind, or a component that couldn't be encoded");
+                return;
+            }
+        },
+    };
+    let at = match (&taken, &join) {
+        (Some(taken), _) => taken.at,
+        (None, Some(join)) => (join.x, join.y),
+        (None, None) => unreachable!("a connection either takes a session over or joins"),
     };
     let mut broadcasts = state.out.subscribe();
     let (tx, mut snapshots) = mpsc::unbounded_channel::<Bytes>();
     // Plain JSON until the client says otherwise (it sends its settings as soon as it connects).
     let client = Client {
         tx,
-        at: (join.x, join.y),
+        at,
         present: false,
         compact: false,
         debug: false,
@@ -718,16 +963,46 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
         encoder: Encoder::new(state.config.pos_scale()),
     };
     state.clients.lock().unwrap().insert(id, client);
-    bus::publish(&state.nats, JOINS.to_string(), &join).await;
-    info!(id, account = %player.account, "player connected");
+    if let Some(join) = &join {
+        bus::publish(&state.nats, JOINS.to_string(), join).await;
+    }
+    if let Some(account) = &session {
+        if taken.is_none() {
+            state
+                .sessions
+                .lock()
+                .unwrap()
+                .start(account.clone(), conn, id, at, kick.clone());
+        }
+        // Tell the other gateways, so a session this player left on one of them lets go.
+        let back = PlayerBack {
+            account: account.clone(),
+            id,
+            gateway: state.gateway,
+            at_ms: time::world_ms(),
+        };
+        bus::publish(&state.nats, PLAYERS_BACK.to_string(), &back).await;
+    }
+    info!(
+        id,
+        account = %player.account,
+        resumed = taken.is_some(),
+        "player connected"
+    );
     stats::PLAYERS.fetch_add(1, Ordering::Relaxed);
 
     // Safety net: if a player vanishes (e.g. their group's process died), re-join them.
     let mut check = tokio::time::interval(Duration::from_secs(1));
     let mut missing_checks = 0u32;
+    // Another connection took this account over, or the player came back on another gateway.
+    let mut kicked = false;
 
     loop {
         let outgoing = tokio::select! {
+            _ = kick.notified() => {
+                kicked = true;
+                break;
+            }
             incoming = receiver.next() => {
                 let reply = match incoming {
                     Some(Ok(Message::Text(text))) => {
@@ -773,20 +1048,38 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
         }
     }
 
-    state.clients.lock().unwrap().remove(&id);
-    // Their entity is about to go: nobody will confirm their commands or input.
-    state
-        .sure
+    let at = state
+        .clients
         .lock()
         .unwrap()
-        .retain(|env| env.to != Address::Entity { id });
+        .remove(&id)
+        .map_or(at, |client| client.at);
     stats::PLAYERS.fetch_sub(1, Ordering::Relaxed);
-    let leave = GroupCommand {
-        to: None,
-        kind: GroupCommandKind::Leave { id },
-    };
-    bus::publish(&state.nats, GROUP_COMMANDS.to_string(), &leave).await;
-    info!(id, "player disconnected");
+    if kicked {
+        // Their account is playing elsewhere: that connection holds the entity now, and
+        // whoever kicked us has already dealt with it.
+        info!(id, "connection closed: taken over");
+        return;
+    }
+    match &session {
+        // Their entity waits for them, where they left it, until the grace period runs out.
+        Some(account) => {
+            state
+                .sessions
+                .lock()
+                .unwrap()
+                .away(account, conn, at, Instant::now());
+            info!(
+                id,
+                seconds = state.options.leave_after.as_secs(),
+                "player disconnected: their entity waits for them"
+            );
+        }
+        None => {
+            leave(&state.nats, &state.sure, id).await;
+            info!(id, "player disconnected");
+        }
+    }
 }
 
 /// Subscribe to `subject` while `wanted`, and drop the subscription (unsubscribing) when not.
@@ -1099,6 +1392,136 @@ mod tests {
             (join.id, join.x, join.y, rules.kind_name(join.kind)),
             (3, 10.5, 10.5, "unit")
         );
+    }
+
+    fn kicker() -> Arc<Notify> {
+        Arc::new(Notify::new())
+    }
+
+    #[test]
+    fn a_player_comes_back_to_the_same_entity_where_they_left_it() {
+        let mut sessions = Sessions::default();
+        let first = sessions.connection();
+        sessions.start("ada".into(), first, 7, (30.5, 32.5), kicker());
+        sessions.away("ada", first, (12.5, 9.0), Instant::now());
+
+        let second = sessions.connection();
+        let again = sessions
+            .claim("ada", second, kicker())
+            .expect("her session");
+        assert_eq!(
+            (again.id, again.at),
+            (7, (12.5, 9.0)),
+            "same entity, where it stands"
+        );
+        assert!(again.kick.is_none(), "nobody was connected as her");
+    }
+
+    #[test]
+    fn a_newer_connection_takes_over_one_that_is_still_open() {
+        let mut sessions = Sessions::default();
+        let (first, first_kick) = (sessions.connection(), kicker());
+        sessions.start("ada".into(), first, 7, (30.5, 32.5), first_kick.clone());
+
+        let second = sessions.connection();
+        let taken = sessions
+            .claim("ada", second, kicker())
+            .expect("her session");
+        assert_eq!(taken.id, 7, "the same entity: one account, one character");
+        assert!(
+            taken
+                .kick
+                .is_some_and(|kick| Arc::ptr_eq(&kick, &first_kick)),
+            "the connection it took over is closed"
+        );
+    }
+
+    #[test]
+    fn only_the_connection_that_owns_a_session_can_put_it_away() {
+        let mut sessions = Sessions::default();
+        let first = sessions.connection();
+        sessions.start("ada".into(), first, 7, (30.5, 32.5), kicker());
+        let second = sessions.connection();
+        sessions
+            .claim("ada", second, kicker())
+            .expect("her session");
+
+        // The connection that was taken over cleans up afterwards: not its session any more.
+        sessions.away("ada", first, (1.0, 1.0), Instant::now());
+        assert!(
+            sessions
+                .expired(
+                    Instant::now() + Duration::from_secs(600),
+                    Duration::from_secs(30)
+                )
+                .is_empty(),
+            "somebody is playing as her"
+        );
+    }
+
+    #[test]
+    fn a_session_nobody_comes_back_to_lets_its_entity_leave() {
+        let mut sessions = Sessions::default();
+        let mine = sessions.connection();
+        let now = Instant::now();
+        sessions.start("ada".into(), mine, 7, (30.5, 32.5), kicker());
+        let grace = Duration::from_secs(30);
+
+        assert!(
+            sessions
+                .expired(now + Duration::from_secs(600), grace)
+                .is_empty(),
+            "connected: it never runs out"
+        );
+        sessions.away("ada", mine, (12.5, 9.0), now);
+        assert!(
+            sessions
+                .expired(now + Duration::from_secs(29), grace)
+                .is_empty(),
+            "still within the grace period"
+        );
+        assert_eq!(sessions.expired(now + grace, grace), vec![7]);
+        let next = sessions.connection();
+        assert!(
+            sessions.claim("ada", next, kicker()).is_none(),
+            "the session is gone: she joins as a new entity"
+        );
+    }
+
+    #[test]
+    fn a_player_who_comes_back_on_another_gateway_leaves_no_body_behind() {
+        let mut sessions = Sessions::default();
+        let (mine, my_kick) = (sessions.connection(), kicker());
+        sessions.start("ada".into(), mine, 7, (30.5, 32.5), my_kick.clone());
+
+        let (id, kick) = sessions
+            .gone_elsewhere("ada", u64::MAX)
+            .expect("her session");
+        assert_eq!(id, 7, "the entity she had here leaves");
+        assert!(
+            kick.is_some_and(|kick| Arc::ptr_eq(&kick, &my_kick)),
+            "and the connection here is closed"
+        );
+        assert!(
+            sessions.gone_elsewhere("ada", u64::MAX).is_none(),
+            "only once"
+        );
+    }
+
+    #[test]
+    fn news_of_a_connection_a_player_has_already_left_keeps_their_session() {
+        let mut sessions = Sessions::default();
+        let mine = sessions.connection();
+        sessions.start("ada".into(), mine, 7, (30.5, 32.5), kicker());
+
+        // She was on another gateway before this session started, and came back here.
+        assert!(
+            sessions.gone_elsewhere("ada", 0).is_none(),
+            "her session here is newer than the message"
+        );
+        let next = sessions.connection();
+        let again = sessions.claim("ada", next, kicker()).expect("still hers");
+        assert_eq!(again.id, 7);
     }
 
     #[test]

@@ -43,7 +43,7 @@ It never sees game traffic and never runs game code.
 
 A gateway holds players' WebSockets. It:
 
-- runs your `connect` function for every connection (turning away the ones it rejects), welcomes each player with an id, your welcome values, the world config and the schema (the names of your components, messages and kinds), and asks the orchestrator to place them with your `join` function,
+- runs your `connect` function for every connection (turning away the ones it rejects), keeps a [session](/Worldmesh/reference/world/#sessions) for every named account so a dropped player can come back to their entity, welcomes each player with an id, your welcome values, the world config and the schema (the names of your components, messages and kinds), and asks the orchestrator to place them with your `join` function,
 - checks every input and command against your types, drops anything that doesn't parse or isn't a registered command, and sends the rest to the player's entity, wherever it is,
 - every tick, tells the cells where its players are looking, merges the views they send back, and sends each player a snapshot.
 
@@ -82,4 +82,5 @@ Each entity has its own subject, so nobody needs to know which group simulates i
 | `spatial.viewers` | Gateways to cells | Where each gateway's players are looking |
 | `gateway.<id>.views` | Cells to one gateway | Its players' views |
 | `gateway.<id>.ids` | Orchestrator to one gateway | Player ids for it to give out |
+| `gateway.all.back` | Gateways to gateways | An account is playing here now, so let its session go there |
 | `control.*` | Various | Heartbeats, assignments, joins, spawns, player ids, commands, stats |
