@@ -1,14 +1,14 @@
-name: worldmesh-flight
+name: worldmesh-character
 
 x-server: &server
-  image: worldmesh-flight-server
+  image: worldmesh-character-server
   build:
     context: ../..
-    dockerfile: examples/flight/Dockerfile
+    dockerfile: examples/character/Dockerfile
     target: server
   environment:
     NATS_URL: nats://nats:4222
-    TICK_HZ: "20"
+    TICK_HZ: "30"
   depends_on:
     - nats
 
@@ -39,7 +39,7 @@ services:
   client:
     build:
       context: ../..
-      dockerfile: examples/flight/Dockerfile
+      dockerfile: examples/character/Dockerfile
       target: client
     depends_on:
       - gateway

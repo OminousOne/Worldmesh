@@ -71,7 +71,7 @@ make example   # Docker: NATS, Postgres, every server role, and the client. Open
 | [`packages/debug`](packages/debug) | `@worldmesh/debug`: the debug panel |
 | [`examples/hello`](examples/hello) | Tag: the smallest complete game, one plugin |
 | [`examples/medieval`](examples/medieval) | Swords, bows, fireballs and bots as Movement, Combat and Bots plugins: server, Pixi client, Docker |
-| [`examples/flight`](examples/flight) | 3D multiplayer drone range with a Three.js client. Run `make flight` and open [Flight Deck](http://localhost:5174). |
+| [`examples/character`](examples/character) | Third-person multiplayer character controller with jumping, stairs and collisions. Run `make character` and open [Traversal Yard](http://localhost:5174). |
 | [`docs`](docs) | The documentation site |
 | [`skills`](skills) | Agent skills for building on Worldmesh |
 

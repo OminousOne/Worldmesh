@@ -5,7 +5,7 @@ export default defineConfig({
     port: 5174,
     strictPort: true,
     proxy: {
-      '/ws': { target: process.env.FLIGHT_GATEWAY ?? 'http://127.0.0.1:8080', ws: true },
+      '/ws': { target: process.env.CHARACTER_GATEWAY ?? 'http://127.0.0.1:8080', ws: true },
     },
   },
 });

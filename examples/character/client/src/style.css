@@ -20,7 +20,7 @@ button, input { font: inherit; }
 button { cursor: pointer; }
 :focus-visible { outline: 2px solid var(--cyan); outline-offset: 4px; }
 
-.deck { width: min(1460px, 100%); margin: 0 auto; padding: 24px clamp(18px, 4vw, 52px); }
+.yard { width: min(1460px, 100%); margin: 0 auto; padding: 24px clamp(18px, 4vw, 52px); }
 .header { display: flex; justify-content: space-between; align-items: end; gap: 16px; margin-bottom: 16px; }
 .wordmark, .label, dt {
   font: 600 0.69rem/1.3 var(--mono);
@@ -42,7 +42,7 @@ h1 { font: 600 clamp(2.6rem, 6vw, 4.2rem)/0.94 var(--display); margin: 3px 0 0; 
 .connection::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
 .connection[data-state="online"]::before { background: #80daaf; box-shadow: 0 0 10px #80daaf77; }
 .connection[data-state="offline"]::before { background: #ff9d92; }
-.wingman, .restart {
+.second-player {
   background: #1d2933;
   border: 1px solid #384b58;
   border-radius: 5px;
@@ -52,8 +52,8 @@ h1 { font: 600 clamp(2.6rem, 6vw, 4.2rem)/0.94 var(--display); margin: 3px 0 0; 
   font-weight: 600;
   font-size: 0.82rem;
 }
-.wingman:hover, .restart:hover { background: #293b49; }
-.wingman span { color: var(--cyan); margin-left: 4px; }
+.second-player:hover { background: #293b49; }
+.second-player span { color: var(--cyan); margin-left: 4px; }
 
 .viewport {
   height: clamp(310px, 61dvh, 780px);
@@ -64,9 +64,10 @@ h1 { font: 600 clamp(2.6rem, 6vw, 4.2rem)/0.94 var(--display); margin: 3px 0 0; 
   border-radius: 9px 9px 0 0;
   background: radial-gradient(ellipse at 54% 76%, #34464e, #182630 50%, #111b25 83%);
 }
-.scene { position: absolute; inset: 0; }
+.scene { position: absolute; inset: 0; touch-action: none; cursor: grab; }
+.scene:active { cursor: grabbing; }
 canvas { display: block; width: 100%; height: 100%; }
-.course, .coordinates {
+.camera-help, .coordinates {
   position: absolute;
   top: clamp(12px, 2.2vw, 26px);
   padding: 12px 15px;
@@ -74,19 +75,14 @@ canvas { display: block; width: 100%; height: 100%; }
   border: 1px solid #384a59;
   border-radius: 5px;
 }
-.course { left: clamp(12px, 2.2vw, 26px); }
+.camera-help { left: clamp(12px, 2.2vw, 26px); }
 .coordinates { right: clamp(12px, 2.2vw, 26px); min-width: 143px; }
-.label, .course-hint, .course-value, .altitude, .boundary { margin: 0; }
-.course-value { font: 600 1.75rem/1 var(--display); margin-top: 4px; }
-.course-hint { font-size: 0.78rem; color: var(--muted); margin-top: 8px; }
-.restart { margin-top: 10px; }
+.label, .camera-hint, .altitude, .contact { margin: 0; }
+.camera-hint { font-size: 0.78rem; color: var(--muted); margin-top: 8px; }
 .altitude { color: var(--accent); white-space: nowrap; margin: 2px 0 3px; }
 .altitude output { font: 600 2.65rem/1 var(--display); font-variant-numeric: tabular-nums; }
 .altitude span { font: 0.68rem/1 var(--mono); }
-meter { width: 100%; height: 9px; display: block; accent-color: var(--accent); }
-meter::-webkit-meter-bar { background: #344452; border: 0; border-radius: 2px; }
-meter::-webkit-meter-optimum-value { background: var(--accent); border-radius: 2px; }
-.boundary { font: 0.68rem/1.3 var(--mono); color: var(--muted); margin-top: 8px; }
+.contact { font: 0.68rem/1.3 var(--mono); color: var(--muted); margin-top: 8px; }
 .graphics-error {
   position: absolute;
   left: 50%;
@@ -143,17 +139,20 @@ meter::-webkit-meter-optimum-value { background: var(--accent); border-radius: 2
 .control-group button span { font-size: 0.72rem; }
 
 @media (max-width: 630px) {
-  .deck { padding: 16px 12px; }
+  .yard { padding: 16px 12px; }
   .header { align-items: start; }
+  h1 { font-size: clamp(1.6rem, 7vw, 2.5rem); }
   .header-actions { flex-direction: column-reverse; align-items: end; }
-  .wingman { padding: 7px 9px; font-size: 0.74rem; }
-  .course, .coordinates { padding: 9px; }
+  .second-player { padding: 7px 9px; font-size: 0.74rem; white-space: nowrap; }
+  .viewport { height: clamp(260px, calc(100dvh - 310px), 720px); }
+  .camera-help, .coordinates { padding: 9px; }
   .coordinates { min-width: 119px; }
-  .course-hint { max-width: 122px; }
+  .camera-hint { max-width: 122px; }
   .readings { flex-wrap: wrap; }
   .readings dl { width: 100%; flex: auto; }
   .readings dl > div { padding: 8px; }
   .readings dl > div:last-child { border-right: 0; }
+  .readings dd { font-size: 0.75rem; white-space: nowrap; }
   dt { letter-spacing: 0.04em; }
   .prediction { border-top: 1px solid var(--line); width: 100%; padding: 7px; }
   .controls { justify-content: start; }

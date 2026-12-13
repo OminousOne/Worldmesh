@@ -1,7 +1,7 @@
 {
   "name": "worldmesh-workspace",
   "private": true,
-  "workspaces": ["packages/*", "examples/medieval/client", "examples/flight/client"],
+  "workspaces": ["packages/*", "examples/medieval/client", "examples/character/client"],
   "scripts": {
     "build": "npm run build --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",

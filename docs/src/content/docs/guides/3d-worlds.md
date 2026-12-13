@@ -5,9 +5,11 @@ description: Configure a 3D world and use depth in spatial queries, actions, and
 
 Use `WorldConfig::new_3d(width, height, depth)` for a 3D world. Positions are floating-point tile coordinates on all three axes, from zero up to each dimension. Use z for altitude and map it to your renderer's up axis. Your game supplies movement, collision, camera, and rendering.
 
-## Fly the example
+## Try the character controller
 
-From the repository root, run `make flight` with Docker running, then open [Flight Deck](http://localhost:5174). Fly with **W A S D**, climb with **E**, and descend with **Q**. Choose **Open second pilot** and climb above altitude 32 to see the Spatial Layer Cell change. Keep climbing to leave the other pilot's view, then descend to return. The **Prediction** toggle shows how Worldmesh draws your own drone from predicted movement or received snapshots. [Example source and controls](https://github.com/OminousOne/Worldmesh/tree/main/examples/flight)
+From the repository root, run `make character` with Docker running, then open [Traversal Yard](http://localhost:5174). Walk with **W A S D**, jump with **Space**, and drag the scene to orbit. Try walking up the stairs and jumping the low barrier. Choose **Open second player** to see another character move in the same yard. The **Prediction** toggle switches between local prediction and interpolated snapshots for your own character. [Example source and controls](https://github.com/OminousOne/Worldmesh/tree/main/examples/character)
+
+The example implements gravity, jumping, steps, and solid obstacles in game code on the Server Entity Group. It sends the static collision boxes in the welcome message so the browser can draw the same yard and run the same controller for prediction.
 
 ## Configure your world
 
