@@ -27,6 +27,7 @@ fn west_east() -> Assignment {
         binary_bus: false,
         group_lag: Vec::new(),
         fake_loss: 0,
+        retired_groups: Vec::new(),
     }
 }
 
@@ -1264,4 +1265,40 @@ fn lag_queue_hands_things_over_in_arrival_order_once_they_have_waited() {
     assert_eq!(ids(q.take_due(t0 + ms(130), ms(100))), vec![3]);
     q.push(t0 + ms(140), cmd(4));
     assert_eq!(ids(q.take_due(t0 + ms(140), Duration::ZERO)), vec![4]);
+}
+
+#[test]
+fn a_restored_checkpoint_ignores_old_actions_and_late_handoffs_from_a_dead_group() {
+    let id = worldmesh_core::protocol::SPAWNED_ID_START + 28;
+    let mut old = world(1);
+    let mut surviving = world(2);
+    spawn_at(&mut old, id, 12.0, 10.0, false);
+    old.step(1_005);
+    release(&mut old, id, 2);
+    let handoff = old.take_releases(1_005).pop().unwrap().1;
+
+    let mut assignment = west_east();
+    assignment.retired_groups.push(1);
+    surviving.set_assignment(&assignment);
+    let saved = SavedEntity {
+        id,
+        kind: "unit".into(),
+        x: 3.5,
+        y: 4.5,
+        tick: 1_004,
+        components: BTreeMap::from([("health".into(), serde_json::json!(70))]),
+    };
+    surviving.restore(vec![saved], 1_004);
+    surviving.receive(handoff);
+    let mut stale = envelope(Address::Entity { id }, 9, 1, damage(30));
+    stale.from.tick = 1_003;
+    surviving.receive(stale);
+    let mut fresh = envelope(Address::Entity { id }, 9, 2, damage(5));
+    fresh.from.tick = 1_005;
+    surviving.receive(fresh);
+    surviving.step(1_006);
+
+    let entity = surviving.entity(id).unwrap();
+    assert_eq!((entity.x, entity.y), (3.5, 4.5));
+    assert_eq!(entity.get::<Health>(), Some(&Health(65)));
 }

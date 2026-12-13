@@ -1,7 +1,7 @@
 //! A bot buys an apple from another bot. Each side checks and changes its own purse.
 
 use serde::{Deserialize, Serialize};
-use worldmesh::{Bundle, Component, EntityId, Message, Plugin, To, World};
+use worldmesh::{Bundle, Component, EntityId, Message, Plugin, To, TransactionOutcome, World};
 
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Purse {
@@ -21,12 +21,20 @@ struct BuyApple {
     seller: EntityId,
 }
 
+#[derive(Message, Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct TradeFinished {
+    pub buyer: EntityId,
+    pub seller: EntityId,
+    pub committed: bool,
+}
+
 pub struct Trade;
 
 impl Plugin for Trade {
     fn build(&self, world: &mut World) {
         world
             .visible::<Purse>()
+            .event::<TradeFinished>()
             .kind(
                 "bot",
                 Bundle::new().with(Purse {
@@ -65,6 +73,13 @@ impl Plugin for Trade {
                 };
                 *purse = Purse { coins, apples };
                 true
+            })
+            .transaction_result(|me, buy: &BuyApple, outcome, _| {
+                me.emit(TradeFinished {
+                    buyer: me.id,
+                    seller: buy.seller,
+                    committed: outcome == TransactionOutcome::Committed,
+                });
             });
     }
 }

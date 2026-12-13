@@ -45,8 +45,8 @@ Cells own equal runs of chunks along a Hilbert curve, so each cell's area is com
 
 ## When a process dies
 
-- A **group** that sends no heartbeat for 3 seconds is dropped, and its entities with it. Its players are placed again: the gateway re-joins a player missing from their own view for 3 seconds.
+- A **group** that sends no heartbeat for 3 seconds is retired. The orchestrator restores its missing saved entities into surviving groups. The gateway claims a saved player’s current checkpoint when rejoining, or uses the normal join if no checkpoint exists.
 - A **cell** that stops is dropped, and its area is re-split among the rest.
 - A **gateway** that stops is noticed within 3 seconds, and the orchestrator removes its players' entities. They reconnect, through it or any other gateway.
 
-A dead group's [saved](/Worldmesh/concepts/saving/) entities come back the next time the whole world starts, as last written. Bringing them back right away is [issue #8](https://github.com/OminousOne/Worldmesh/issues/8).
+See [Recovering from a group crash](/Worldmesh/concepts/saving/#recovering-from-a-group-crash) for checkpoint and transaction behavior.

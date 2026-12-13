@@ -106,6 +106,10 @@ Back it up like any database, for example with `pg_dump`.
 
 `TestWorld::save_to` saves to an in-memory store, and `restart()` stops every process and brings the saved entities back. See [Testing game rules](/Worldmesh/guides/testing/#saving-and-restarting).
 
-:::note
-Saved entities come back when the whole world starts. A single group that dies mid-run still loses its entities until then. Bringing them back right away is [issue #8](https://github.com/OminousOne/Worldmesh/issues/8).
-:::
+## Recovering from a group crash
+
+After a Server Entity Group misses heartbeats for three seconds, the orchestrator retires it and checks which entities still have a live owner. Surviving groups load the missing saved entities from their latest checkpoints while the rest of the world keeps ticking. Late writes and actions from before recovery cannot replace or replay the checkpoint.
+
+A connected player's gateway claims the same entity id when it rejoins. The orchestrator accepts a checkpoint from a live session it has tracked since the player joined. Without such a checkpoint, it places the gateway's ordinary join spawn. Saved players still wait for a claim when the entire world starts. [Finding a character by account](https://github.com/OminousOne/Worldmesh/issues/39) is separate from live recovery.
+
+Restoring a checkpoint preserves committed transactions and aborts unfinished exchanges involving that entity. Ordinary changes since the last checkpoint and in-flight traffic from the crashed group can be lost.

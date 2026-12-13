@@ -3,11 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use worldmesh_core::protocol::{EntityId, Envelope};
 use worldmesh_core::{codec, subjects::random_gateway_id, time};
-use worldmesh_store::transactions::{Exchange, Proposal, Vote};
+use worldmesh_store::transactions::{Decision, Proposal, Vote};
 
-use crate::{Component, Entity, Message, Rules};
+use crate::{Component, Entity, Me, Message, Rules};
 
 /// Who is taking part in an exchange.
 pub struct TransactionContext<'a> {
@@ -33,6 +35,29 @@ impl Participant<'_> {
     pub fn get_mut<T: Component>(&mut self) -> Option<&mut T> {
         self.0.get_mut::<T>()
     }
+}
+
+/// The final result of a queued exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionOutcome {
+    Committed,
+    Aborted,
+}
+
+impl TransactionOutcome {
+    pub(crate) fn ready(decision: Decision, tick: u64) -> Option<Self> {
+        match decision {
+            Decision::Committed(at) if tick > at => Some(Self::Committed),
+            Decision::Aborted => Some(Self::Aborted),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct TrackedProposal {
+    pub proposal: Proposal,
+    pub submitted: bool,
 }
 
 /// Why a proposal could not be queued by [`crate::Me::transaction`].
@@ -67,6 +92,15 @@ impl std::error::Error for TransactionError {}
 
 pub(crate) type Handler =
     Arc<dyn Fn(&mut Participant<'_>, &[u8], &TransactionContext<'_>) -> bool + Send + Sync>;
+
+pub(crate) type ResultHandler =
+    Arc<dyn Fn(&mut Me<'_>, &[u8], TransactionOutcome, &TransactionContext<'_>) + Send + Sync>;
+
+pub(crate) struct Handlers {
+    pub message_type: std::any::TypeId,
+    pub prepare: Handler,
+    pub result: Option<ResultHandler>,
+}
 
 pub(crate) fn proposal<M: Message>(
     rules: &Rules,
@@ -113,29 +147,5 @@ pub(crate) struct Prepared {
 pub(crate) struct Transactions {
     pub enabled: bool,
     pub prepared: BTreeMap<EntityId, Prepared>,
-    pub proposals: Vec<Proposal>,
     pub votes: Vec<Vote>,
-}
-
-impl Transactions {
-    pub fn exchange(&mut self, tick: u64, owned: Vec<EntityId>) -> Exchange {
-        self.proposals.retain(|p| p.expires > tick);
-        let proposals = std::mem::take(&mut self.proposals);
-        let votes = std::mem::take(&mut self.votes);
-        let watching = self
-            .prepared
-            .values()
-            .map(|p| p.proposal.clone())
-            .chain(votes.iter().map(|v| v.proposal.clone()))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        Exchange {
-            tick,
-            owned,
-            watching,
-            proposals,
-            votes,
-        }
-    }
 }

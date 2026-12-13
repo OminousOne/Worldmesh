@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use worldmesh_sim::{Bundle, Stage, To};
+use worldmesh_sim::{Bundle, Stage, To, TransactionOutcome};
 
 use super::*;
 
@@ -21,6 +21,12 @@ impl Message for Transfer {
     const NAME: &'static str = "transfer";
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct Results(Vec<(u8, bool, u8)>);
+impl Component for Results {
+    const NAME: &'static str = "results";
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 struct Deposit;
 impl Message for Deposit {
@@ -37,7 +43,12 @@ fn setup(amount: u8) -> (TestWorld, Arc<MemoryStore>, EntityId, EntityId) {
     let mut world = World::new(WorldConfig::default());
     world
         .component::<Order>()
-        .kind("account", Bundle::new().with(Balance::default()))
+        .kind(
+            "account",
+            Bundle::new()
+                .with(Balance::default())
+                .with(Results::default()),
+        )
         .saved("account")
         .kind("observer", Bundle::new())
         .join(|_| Spawn::new("observer", 0.0, 0.0))
@@ -66,6 +77,16 @@ fn setup(amount: u8) -> (TestWorld, Arc<MemoryStore>, EntityId, EntityId) {
             };
             balance.0 = amount;
             true
+        })
+        .transaction_result(|me, proposal: &Transfer, outcome, context| {
+            assert_eq!(me.id, context.proposer);
+            assert_eq!(context.participants.len(), 2);
+            let balance = me.get::<Balance>().unwrap().0;
+            me.get_mut::<Results>().unwrap().0.push((
+                proposal.0,
+                outcome == TransactionOutcome::Committed,
+                balance,
+            ));
         });
     let mut w = TestWorld::new(world, 3, 2);
     let store = Arc::new(MemoryStore::default());
@@ -159,4 +180,69 @@ fn reliable_actions_wait_for_a_prepared_entity_and_land_once() {
     assert_eq!(balances(&w, a, b), (10, 0));
     w.run(8);
     assert_eq!(balances(&w, a, b), (7, 4));
+}
+
+#[test]
+fn the_proposer_gets_one_result_with_the_committed_data_after_a_handoff() {
+    let (mut w, _, a, b) = setup(3);
+    w.lose(30);
+    w.hand_off(a, 3);
+    w.run(30);
+    assert_eq!(w.group_of(a), Some(3));
+    assert_eq!(balances(&w, a, b), (7, 3));
+    assert_eq!(
+        w.entity(a).unwrap().get::<Results>().unwrap().0,
+        [(3, true, 7)]
+    );
+    assert!(w.entity(b).unwrap().get::<Results>().unwrap().0.is_empty());
+}
+
+#[test]
+fn the_proposer_gets_one_abort_result() {
+    let (mut w, _, a, b) = setup(11);
+    w.run(30);
+    assert_eq!(balances(&w, a, b), (10, 0));
+    assert_eq!(
+        w.entity(a).unwrap().get::<Results>().unwrap().0,
+        [(11, false, 10)]
+    );
+}
+
+fn recover_in_a_surviving_group(w: &mut TestWorld, store: &MemoryStore, id: EntityId) {
+    let saved = futures::executor::block_on(store.recover(vec![id], w.tick)).unwrap();
+    assert_eq!(w.groups.get_mut(&3).unwrap().restore(saved, w.tick), 1);
+}
+
+#[test]
+fn a_restored_participant_uses_its_checkpoint_when_the_trade_was_interrupted() {
+    let (mut w, store, a, b) = setup(3);
+    w.run(2);
+    drop(w.groups.remove(&2).unwrap());
+    recover_in_a_surviving_group(&mut w, &store, b);
+    w.run(8);
+    assert_eq!(w.group_of(b), Some(3));
+    assert_eq!(balances(&w, a, b), (10, 0));
+    assert_eq!(
+        w.entity(a).unwrap().get::<Results>().unwrap().0,
+        [(3, false, 10)]
+    );
+}
+
+#[test]
+fn a_restored_participant_observes_a_durable_commit_after_the_other_group_continues() {
+    let (mut w, store, a, b) = setup(3);
+    w.run(2);
+    let mut group = w.groups.remove(&2).unwrap();
+    let vote = group.transaction_exchange(w.tick + 1).unwrap();
+    futures::executor::block_on(store.exchange(vote)).unwrap();
+    drop(group);
+    w.run(8);
+    recover_in_a_surviving_group(&mut w, &store, b);
+    w.run(4);
+    assert_eq!(w.group_of(b), Some(3));
+    assert_eq!(balances(&w, a, b), (7, 3));
+    assert_eq!(
+        w.entity(a).unwrap().get::<Results>().unwrap().0,
+        [(3, true, 7)]
+    );
 }

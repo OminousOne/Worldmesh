@@ -30,6 +30,7 @@ worldmesh::run(world).await
 | `command(f)` | A handler for a command `C`: `Fn(&mut Me, &C)` |
 | `action(f)` | A handler for an action `A`: `Fn(&mut Me, &A, &Incoming)` |
 | `transaction(f)` | One handler for a proposal type `M`. It runs on each participant and returns whether that participant accepts. |
+| `transaction_result(f)` | After registering a proposal type, handle its `TransactionOutcome` on the proposing entity. The handler receives `Me`, the original proposal, the outcome, and the participant context. |
 | `event::<E>()` | An event type |
 | `system(stage, f)` | `Fn(&mut Me)`, for every entity, every tick |
 | `system_for::<T>(stage, f)` | The same, only for entities with a `T` |

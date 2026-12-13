@@ -453,6 +453,7 @@ mod tests {
             binary_bus: true,
             group_lag: vec![(3, 200)],
             fake_loss: 30,
+            retired_groups: vec![6],
             ..Default::default()
         });
         round_trip(&Acks {

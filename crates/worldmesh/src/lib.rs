@@ -54,7 +54,7 @@ pub use protocol::{EntityId, GroupId, SPAWNED_ID_START};
 pub use worldmesh_sim::{
     Account, AnyComponent, Bundle, Category, Component, Connect, Entity, Incoming, Me, Message,
     Nearby, Participant, Player, Plugin, Query, Rules, Spawn, Stage, Timed, To, TransactionContext,
-    TransactionError, Wire, World,
+    TransactionError, TransactionOutcome, Wire, World,
 };
 
 /// `#[derive(Component)]` and `#[derive(Message)]`. Name one with

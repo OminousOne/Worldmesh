@@ -14,7 +14,7 @@
 //! hand off: when the orchestrator gives a chunk to another cell, the groups' next reports
 //! simply go there. It never runs game code.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
@@ -61,6 +61,7 @@ pub struct SpatialWorld {
     held: BTreeMap<GroupId, (u64, Vec<ViewEntity>)>,
     /// When each group's last report arrived (a lagging group is late, not dead).
     heard: BTreeMap<GroupId, Instant>,
+    retired_groups: BTreeSet<GroupId>,
     /// Questions waiting for the next answer round: (asking group, question).
     queries: Vec<(GroupId, SenseQuery)>,
     /// Questions answered in the last round, for the debug overlay in players' views.
@@ -88,6 +89,7 @@ impl SpatialWorld {
             active: false,
             held: BTreeMap::new(),
             heard: BTreeMap::new(),
+            retired_groups: BTreeSet::new(),
             queries: Vec::new(),
             answered: Vec::new(),
             events: Vec::new(),
@@ -103,6 +105,11 @@ impl SpatialWorld {
     pub fn set_assignment(&mut self, assignment: &Assignment) {
         self.owners = Some(assignment.owners.clone());
         self.active = assignment.spatial.contains(&self.spatial_id);
+        self.retired_groups = assignment.retired_groups.iter().copied().collect();
+        self.held.retain(|id, _| !self.retired_groups.contains(id));
+        self.heard.retain(|id, _| !self.retired_groups.contains(id));
+        self.queries
+            .retain(|(id, _)| !self.retired_groups.contains(id));
         // Groups taken out of use won't confirm anything any more.
         self.sent
             .retain_confirmers(|id| assignment.groups.contains(&id));
@@ -126,7 +133,7 @@ impl SpatialWorld {
     /// A group's report replaces everything we had from it: an entity that walked out of our
     /// area just isn't listed any more.
     pub fn receive_report(&mut self, report: GroupReport) {
-        if !self.active {
+        if !self.active || self.retired_groups.contains(&report.group) {
             return;
         }
         let (group, spatial) = (report.group, self.spatial_id);
@@ -668,6 +675,7 @@ mod tests {
             binary_bus: false,
             group_lag: Vec::new(),
             fake_loss: 0,
+            retired_groups: Vec::new(),
         }
     }
 

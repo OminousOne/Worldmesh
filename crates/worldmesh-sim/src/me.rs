@@ -177,7 +177,6 @@ pub(crate) struct Requests {
     pub events: Vec<EventAt>,
     pub spawns: Vec<NewEntity>,
     pub queries: Vec<SenseQuery>,
-    pub transactions: Vec<worldmesh_store::transactions::Proposal>,
 }
 
 /// The entity being simulated, and everything game code can do from it.
@@ -215,8 +214,8 @@ impl std::ops::DerefMut for Me<'_> {
 impl<'a> Me<'a> {
     /// Propose an exchange between this entity and one to fifteen distinct others. Every
     /// participant must be of a saved kind and accept through [`crate::World::transaction`].
-    /// Success here means the proposal was queued. Its edits become visible on a later tick
-    /// if the store commits them together.
+    /// Success here means the proposal was queued. Use [`crate::World::transaction_result`]
+    /// to handle the final outcome on the proposing entity.
     pub fn transaction<M: Message>(
         &mut self,
         others: &[EntityId],
@@ -233,7 +232,12 @@ impl<'a> Me<'a> {
             self.rules, self.id, self.tick, sequence, others, message,
         )?;
         self.meta.seq = sequence;
-        self.requests.transactions.push(proposal);
+        self.meta
+            .transactions
+            .push(crate::transaction::TrackedProposal {
+                proposal,
+                submitted: false,
+            });
         Ok(())
     }
 

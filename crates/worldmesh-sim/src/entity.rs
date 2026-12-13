@@ -151,6 +151,12 @@ pub(crate) struct Meta {
     /// A hash of what was last saved to the store (0: never saved), so only changes are written.
     #[serde(default)]
     pub saved: u64,
+    /// Unsettled proposals and result callbacks follow the proposer between live groups.
+    #[serde(default)]
+    pub transactions: Vec<crate::transaction::TrackedProposal>,
+    /// A restored record cannot replay traffic that may already be in its checkpoint.
+    #[serde(default)]
+    pub checkpoint_tick: u64,
 }
 
 /// An entity and its bookkeeping, as simulated by a group.

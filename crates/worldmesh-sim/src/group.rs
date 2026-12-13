@@ -31,7 +31,9 @@ use tracing::{debug, info, warn};
 
 use crate::entity::{Entity, Meta, Record};
 use crate::me::{Incoming, Me, Requests};
-use crate::transaction::{Participant, Prepared, TransactionContext, Transactions};
+use crate::transaction::{
+    Participant, Prepared, TransactionContext, TransactionOutcome, Transactions,
+};
 use crate::world::Rules;
 use worldmesh_core::config::WorldConfig;
 use worldmesh_core::protocol::{
@@ -99,6 +101,7 @@ pub struct GroupWorld {
     spatial: Vec<GroupId>,
     /// Groups in use: each confirms an action sent to everyone.
     groups: Vec<GroupId>,
+    retired_groups: BTreeSet<GroupId>,
     /// The tick being simulated.
     now: u64,
     /// Entities simulated here. A BTreeMap so iteration order is deterministic.
@@ -154,6 +157,7 @@ impl GroupWorld {
             owners: None,
             spatial: Vec::new(),
             groups: Vec::new(),
+            retired_groups: BTreeSet::new(),
             now: 0,
             entities: BTreeMap::new(),
             schedule: BTreeMap::new(),
@@ -194,16 +198,34 @@ impl GroupWorld {
     /// Capture work for the shared store without waiting on it on the simulation thread.
     pub fn transaction_exchange(&mut self, tick: u64) -> Option<Exchange> {
         self.transactions.enabled.then(|| {
-            self.transactions
-                .exchange(tick, self.entities.keys().copied().collect())
+            let votes = std::mem::take(&mut self.transactions.votes);
+            let mut watching: BTreeSet<_> = self
+                .transactions
+                .prepared
+                .values()
+                .map(|p| p.proposal.clone())
+                .chain(votes.iter().map(|v| v.proposal.clone()))
+                .collect();
+            let mut proposals = Vec::new();
+            for tracked in self.entities.values().flat_map(|r| &r.meta.transactions) {
+                watching.insert(tracked.proposal.id.clone());
+                if !tracked.submitted {
+                    proposals.push(tracked.proposal.clone());
+                }
+            }
+            Exchange {
+                tick,
+                owned: self.entities.keys().copied().collect(),
+                watching: watching.into_iter().collect(),
+                proposals,
+                votes,
+            }
         })
     }
 
     /// A failed round can be sent again, even if the store already received it.
     pub fn retry_transaction_exchange(&mut self, mut exchange: Exchange) {
-        exchange.proposals.append(&mut self.transactions.proposals);
         exchange.votes.append(&mut self.transactions.votes);
-        self.transactions.proposals = exchange.proposals;
         self.transactions.votes = exchange.votes;
     }
 
@@ -212,12 +234,10 @@ impl GroupWorld {
         self.now = tick;
         let mut deliveries = Vec::new();
         for entry in &entries {
-            let committed = match entry.decision {
-                Decision::Pending => continue,
-                Decision::Committed(at) if tick <= at => continue,
-                Decision::Committed(_) => true,
-                Decision::Aborted => false,
+            let Some(outcome) = TransactionOutcome::ready(entry.decision, tick) else {
+                continue;
             };
+            let committed = outcome == TransactionOutcome::Committed;
             for &id in &entry.proposal.participants {
                 if self
                     .transactions
@@ -244,10 +264,51 @@ impl GroupWorld {
         for (id, env) in deliveries {
             self.apply_delivery(id, &env, tick);
         }
+        for entry in &entries {
+            self.notify_transaction_result(entry, tick);
+        }
         for entry in entries {
             if entry.decision == Decision::Pending && tick < entry.proposal.expires {
                 self.prepare_transaction(entry, tick);
             }
+        }
+    }
+
+    fn notify_transaction_result(&mut self, entry: &Transaction, tick: u64) {
+        let proposal = &entry.proposal;
+        let proposer = proposal.participants[0];
+        let Some(record) = self.entities.get_mut(&proposer) else {
+            return;
+        };
+        let Some(index) = record
+            .meta
+            .transactions
+            .iter()
+            .position(|p| p.proposal.id == proposal.id)
+        else {
+            return;
+        };
+        record.meta.transactions[index].submitted = true;
+        let Some(outcome) = TransactionOutcome::ready(entry.decision, tick) else {
+            return;
+        };
+        if self.transactions.prepared.contains_key(&proposer) {
+            return;
+        }
+        record.meta.transactions.remove(index);
+        let handler = self
+            .rules
+            .transactions
+            .get(proposal.name.as_str())
+            .and_then(|handlers| handlers.result.clone());
+        if let Some(handler) = handler {
+            let context = TransactionContext {
+                proposer,
+                participants: &proposal.participants,
+            };
+            self.with_me(proposer, tick, 0, &[], |me| {
+                handler(me, &proposal.body, outcome, &context)
+            });
         }
     }
 
@@ -270,8 +331,8 @@ impl GroupWorld {
             let saved = (!entry.prepared(id) && self.rules.kind_saved(change.kind))
                 .then(|| self.rules.transactions.get(proposal.name.as_str()))
                 .flatten()
-                .filter(|(_, handler)| {
-                    handler(&mut Participant(&mut change), &proposal.body, &context)
+                .filter(|handlers| {
+                    (handlers.prepare)(&mut Participant(&mut change), &proposal.body, &context)
                 })
                 .and_then(|_| self.rules.to_saved(&change, prepared_at));
             self.transactions.prepared.insert(
@@ -295,6 +356,11 @@ impl GroupWorld {
         self.owners = Some(assignment.owners.clone());
         self.spatial = assignment.spatial.clone();
         self.groups = assignment.groups.clone();
+        self.retired_groups = assignment.retired_groups.iter().copied().collect();
+        self.releases
+            .retain(|(_, to)| !self.retired_groups.contains(to));
+        self.handing_off
+            .retain_confirmers(|id| !self.retired_groups.contains(&id));
         // Groups and cells taken out of use won't confirm anything any more.
         let (groups, spatial) = (&self.groups, &self.spatial);
         self.sent
@@ -383,7 +449,11 @@ impl GroupWorld {
             GroupCommandKind::Release { moves } => {
                 for (id, to) in moves {
                     let queued = self.releases.iter().any(|(r, _)| *r == id);
-                    if to != self.group_id && self.entities.contains_key(&id) && !queued {
+                    if to != self.group_id
+                        && !self.retired_groups.contains(&to)
+                        && self.entities.contains_key(&id)
+                        && !queued
+                    {
                         self.releases.push((id, to));
                     }
                 }
@@ -412,7 +482,11 @@ impl GroupWorld {
     /// Saved entities to read from the store (the orchestrator asked us to bring them back),
     /// for [`GroupWorld::restore`].
     pub fn take_loads(&mut self) -> Vec<EntityId> {
-        std::mem::take(&mut self.loads)
+        let mut ids = std::mem::take(&mut self.loads);
+        ids.retain(|id| !self.entities.contains_key(id) && !self.left.contains(id));
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     /// Bring saved entities back, as of tick `tick` (they're simulated from the next one).
@@ -420,7 +494,7 @@ impl GroupWorld {
     pub fn restore(&mut self, saved: Vec<SavedEntity>, tick: u64) -> usize {
         let mut n = 0;
         for s in saved {
-            if self.entities.contains_key(&s.id) {
+            if self.left.contains(&s.id) || self.entities.contains_key(&s.id) {
                 continue;
             }
             let entity = match self.rules.from_saved(&s) {
@@ -431,13 +505,15 @@ impl GroupWorld {
                 }
             };
             let meta = Meta {
-                last_tick: tick,
+                last_tick: tick.max(s.tick),
+                checkpoint_tick: s.tick,
                 // Above any number it used before it was saved, so receivers that still
                 // remember its old envelopes never mistake a new one for a copy.
                 seq: time::world_ms() << 20,
                 saved: content_hash(&entity),
                 ..Meta::default()
             };
+            self.moved.remove(&s.id);
             self.entities.insert(s.id, Record { entity, meta });
             n += 1;
         }
@@ -508,9 +584,11 @@ impl GroupWorld {
                 ref input,
             } => {
                 if let Address::Entity { id } = env.to {
-                    if self.entities.contains_key(&id) {
-                        let input = input.clone();
-                        self.schedule_input(id, at_tick, sub, env.seq, input);
+                    if let Some(record) = self.entities.get(&id) {
+                        if env.from.tick >= record.meta.checkpoint_tick {
+                            let input = input.clone();
+                            self.schedule_input(id, at_tick, sub, env.seq, input);
+                        }
                         self.confirm(&env);
                     } else {
                         self.forward(id, env);
@@ -519,7 +597,9 @@ impl GroupWorld {
             }
             Kind::Handoff { ref entity } => {
                 let key = (env.from.id, env.from.group, env.seq);
-                if self.handoffs_seen.first(key, self.now.max(env.from.tick)) {
+                if !self.retired_groups.contains(&env.from.group)
+                    && self.handoffs_seen.first(key, self.now.max(env.from.tick))
+                {
                     let bytes = entity.clone();
                     self.receive_handoff(&bytes);
                 }
@@ -559,7 +639,12 @@ impl GroupWorld {
             return;
         };
         let id = record.entity.id;
-        if self.left.contains(&id) {
+        if self.left.contains(&id)
+            || self
+                .entities
+                .get(&id)
+                .is_some_and(|current| current.meta.last_tick >= record.meta.last_tick)
+        {
             return;
         }
         for (at_tick, sub, seq, input) in std::mem::take(&mut record.meta.pending) {
@@ -710,7 +795,6 @@ impl GroupWorld {
             f(&mut me);
         }
         if despawned {
-            requests.transactions.clear();
             self.schedule.remove(&id);
             self.senses.remove(&id);
             self.releases.retain(|(r, _)| *r != id);
@@ -733,7 +817,6 @@ impl GroupWorld {
         }
         self.events.extend(requests.events);
         self.spawns.extend(requests.spawns);
-        self.transactions.proposals.extend(requests.transactions);
         self.counters.queries += requests.queries.len() as u64;
         self.queries.extend(requests.queries);
     }
@@ -990,10 +1073,11 @@ impl GroupWorld {
         let Some(record) = self.entities.get_mut(&id) else {
             return false;
         };
-        record
-            .meta
-            .recent
-            .first((from.id, seq, from.group == 0), tick)
+        from.tick >= record.meta.checkpoint_tick
+            && record
+                .meta
+                .recent
+                .first((from.id, seq, from.group == 0), tick)
     }
 
     // ---- What goes out after a tick ----
@@ -1245,6 +1329,8 @@ impl LagQueue {
 
 // ---- The process ----
 
+type LoadResult = (Vec<EntityId>, Result<Vec<SavedEntity>>);
+
 /// One group in a host process: its world, its subscriptions, and its fake lag.
 struct Runner {
     world: GroupWorld,
@@ -1264,11 +1350,9 @@ struct Runner {
     /// The world's store and the process's writer, if it saves.
     saving: Option<(Arc<dyn Store>, Saver)>,
     transactions: Option<tokio::task::JoinHandle<(Exchange, Result<Vec<Transaction>>)>>,
-    /// Saved entities read back from the store, to restore.
-    loaded: (
-        tokio::sync::mpsc::UnboundedSender<Vec<SavedEntity>>,
-        UnboundedReceiver<Vec<SavedEntity>>,
-    ),
+    /// Restores already in flight. Only one read per id can fence the store at a time.
+    loading: BTreeSet<EntityId>,
+    loaded: (UnboundedSender<LoadResult>, UnboundedReceiver<LoadResult>),
 }
 
 /// How a group process saves: to which store, through which writer, and how often each entity
@@ -1326,6 +1410,7 @@ impl Runner {
             delayed,
             last_due: Instant::now(),
             saving: saving.map(|s| (s.store.clone(), s.saver.clone())),
+            loading: BTreeSet::new(),
             loaded: tokio::sync::mpsc::unbounded_channel(),
             transactions: None,
         })
@@ -1347,14 +1432,25 @@ impl Runner {
     /// Restore saved entities read since the last tick, and start reading the ones the
     /// orchestrator just asked for.
     fn load(&mut self, tick: u64) {
-        while let Ok(saved) = self.loaded.1.try_recv() {
-            let n = self.world.restore(saved, tick.saturating_sub(1));
-            info!(
-                group = format!("{:04x}", self.world.group_id),
-                n, "saved entities brought back"
-            );
+        while let Ok((ids, result)) = self.loaded.1.try_recv() {
+            for id in ids {
+                self.loading.remove(&id);
+            }
+            match result {
+                Ok(saved) => {
+                    let n = self.world.restore(saved, tick.saturating_sub(1));
+                    if n > 0 {
+                        info!(
+                            group = format!("{:04x}", self.world.group_id),
+                            n, "saved entities brought back"
+                        );
+                    }
+                }
+                Err(err) => warn!(%err, "reading saved entities failed"),
+            }
         }
-        let ids = self.world.take_loads();
+        let mut ids = self.world.take_loads();
+        ids.retain(|id| !self.loading.contains(id));
         if ids.is_empty() {
             return;
         }
@@ -1365,15 +1461,11 @@ impl Runner {
             );
             return;
         };
+        self.loading.extend(ids.iter().copied());
         let (store, tx) = (store.clone(), self.loaded.0.clone());
         tokio::spawn(async move {
-            match store.read(ids).await {
-                Ok(saved) => {
-                    let _ = tx.send(saved);
-                }
-                // The orchestrator asks again for any it doesn't see come back.
-                Err(err) => warn!(err = format!("{err:#}"), "reading saved entities failed"),
-            }
+            let result = store.recover(ids.clone(), time::current_tick()).await;
+            let _ = tx.send((ids, result));
         });
     }
 
@@ -1594,6 +1686,7 @@ pub async fn run(
         while let Ok(a) = assignments.try_recv() {
             bus::set_binary(a.binary_bus);
             bus::set_fake_loss(a.fake_loss);
+            runners.retain(|id, _| !a.retired_groups.contains(id));
             for (id, r) in runners.iter_mut() {
                 r.world.set_assignment(&a);
                 let lag = lag_of(&a, *id);
@@ -1613,6 +1706,12 @@ pub async fn run(
                 continue;
             }
             for id in cmd.start {
+                if assignment
+                    .as_ref()
+                    .is_some_and(|a| a.retired_groups.contains(&id))
+                {
+                    continue;
+                }
                 if let std::collections::btree_map::Entry::Vacant(slot) = runners.entry(id) {
                     slot.insert(
                         Runner::start(

@@ -135,6 +135,7 @@ impl TestWorld {
             binary_bus: true,
             group_lag: Vec::new(),
             fake_loss: 0,
+            retired_groups: Vec::new(),
         };
         let groups = group_ids
             .iter()

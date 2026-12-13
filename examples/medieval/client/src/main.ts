@@ -682,6 +682,9 @@ async function main() {
   };
   client.on('used', (used) => onGameEvent({ k: 'used', ...used }));
   client.on('effect', (effect) => onGameEvent({ k: 'effect', ...effect }));
+  client.on('trade_finished', ({ buyer, seller, committed }) => {
+    if (!committed) log(`${unitName(buyer)} and ${unitName(seller)} could not complete the trade.`);
+  });
 
   // ---- Combat and bots (a section of the debug panel) ----
   const bots = panel.addSection('Combat and bots');

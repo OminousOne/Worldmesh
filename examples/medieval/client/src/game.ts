@@ -43,7 +43,11 @@ export type Effect = {
 };
 
 /** The game's events, by name. */
-export type Events = { used: Used; effect: Effect };
+export type Events = {
+  used: Used;
+  effect: Effect;
+  trade_finished: { buyer: number; seller: number; committed: boolean };
+};
 
 /** An event as the drawing code keeps it, tagged with its name. */
 export type Happening = ({ k: 'used' } & Used) | ({ k: 'effect' } & Effect);

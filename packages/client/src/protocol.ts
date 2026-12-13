@@ -43,6 +43,7 @@ export type Assignment = {
   group_lag: [ProcessId, number][];
   /** Fake loss (debug): % of envelopes and confirmations every process drops. */
   fake_loss?: number;
+  retired_groups?: ProcessId[];
 };
 
 export type Rate = { msgs: number; bytes: number };

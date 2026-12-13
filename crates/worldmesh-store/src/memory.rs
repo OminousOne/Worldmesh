@@ -125,6 +125,34 @@ impl Store for MemoryStore {
         })
     }
 
+    fn recover(&self, ids: Vec<EntityId>, tick: u64) -> BoxFuture<'_, Result<Vec<SavedEntity>>> {
+        Box::pin(async move {
+            let mut journal = self.journal.lock().unwrap();
+            let mut rows = self.rows.lock().unwrap();
+            for entry in journal.values_mut() {
+                if entry.decision == Decision::Pending
+                    && entry
+                        .proposal
+                        .participants
+                        .iter()
+                        .any(|id| ids.contains(id))
+                {
+                    entry.abort();
+                }
+            }
+            Ok(ids
+                .into_iter()
+                .filter_map(|id| {
+                    let row = rows.get_mut(&id)?;
+                    let saved = row.saved.as_mut()?;
+                    row.tick = row.tick.max(tick);
+                    saved.tick = row.tick;
+                    Some(saved.clone())
+                })
+                .collect())
+        })
+    }
+
     fn abort_pending_transactions(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             for entry in self.journal.lock().unwrap().values_mut() {
@@ -150,5 +178,6 @@ mod tests {
         let store = MemoryStore::default();
         crate::tests::behaves(&store).await;
         crate::tests::transactions_are_atomic(&store).await;
+        crate::tests::recovers_only_the_requested_checkpoints(&store).await;
     }
 }

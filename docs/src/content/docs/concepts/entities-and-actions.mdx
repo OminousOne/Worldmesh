@@ -74,7 +74,7 @@ Some things are always sure:
 | Players' inputs | Sure, but only the latest: a newer input replaces one still unconfirmed, and the group ignores an input older than one it already applied |
 
 :::note
-Sure means sure while the processes stay up. If a group's process crashes, the sure actions it was still waiting on die with it, along with its entities ([issue #8](https://github.com/OminousOne/Worldmesh/issues/8)).
+Delivery retries live in the sending process. If it crashes, the [restored checkpoint](/Worldmesh/concepts/saving/#recovering-from-a-group-crash) includes completed saves. Actions still waiting on the failed process can be lost.
 :::
 
 ### Never twice
@@ -144,7 +144,9 @@ world.transaction(|participant, _: &PayCoin, context| {
 
 Every participant must belong to a [saved kind](/Worldmesh/concepts/saving/) and the groups must share a Postgres store. `Ok(())` from `me.transaction` means the proposal was queued. Every participant must vote to commit, and a missing participant or vote makes the proposal expire after two seconds. While a participant waits for the decision, its group pauses its systems and holds its actions, commands, inputs, and handoffs. A prepared participant waits for the store to return a decision, including during a store outage.
 
-The store writes all accepted snapshots and the commit decision together. If a group crashes before its vote is recorded, the exchange can expire. If its vote was recorded and the exchange commits, the committed entity state is saved even if that group never sees the result. When the world restarts it discards unfinished proposals. [Immediate recovery of entities from a dead group](https://github.com/OminousOne/Worldmesh/issues/8) is still open. Independent groups resume their simulation as they read the decision. Spatial queries and client snapshots can reflect different ticks as usual.
+Register `world.transaction_result` after the participant handler to handle `TransactionOutcome::Committed` or `TransactionOutcome::Aborted` on the proposer. The result handler gets `Me`, the original proposal and the participant context. Committed edits are already visible on `Me` when it runs. A live handoff carries the pending result with the proposer. A crash that loses the proposer’s in-memory state can also lose its callback.
+
+The store writes all accepted snapshots and the commit decision together. [Recovery](/Worldmesh/concepts/saving/#recovering-from-a-group-crash) aborts unfinished proposals touching a restored entity and includes any transaction that already committed. Independent groups resume their simulation as they read the decision. Spatial queries and client snapshots can reflect different ticks.
 
 ## Commands
 

@@ -58,6 +58,26 @@ pub struct SavedEntity {
     pub components: BTreeMap<String, Value>,
 }
 
+/// A saved entity's location and checkpoint tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Checkpoint {
+    pub id: EntityId,
+    pub x: f32,
+    pub y: f32,
+    pub tick: u64,
+}
+
+impl From<&SavedEntity> for Checkpoint {
+    fn from(saved: &SavedEntity) -> Self {
+        Self {
+            id: saved.id,
+            x: saved.x,
+            y: saved.y,
+            tick: saved.tick,
+        }
+    }
+}
+
 /// One change to the store.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
@@ -99,6 +119,17 @@ pub trait Store: Send + Sync + 'static {
 
     /// These entities, as saved. Ones that were never saved, or were removed, are left out.
     fn read(&self, ids: Vec<EntityId>) -> BoxFuture<'_, Result<Vec<SavedEntity>>>;
+
+    /// Locate these saved entities without loading their components into the orchestrator.
+    fn locate(&self, ids: Vec<EntityId>) -> BoxFuture<'_, Result<Vec<Checkpoint>>> {
+        Box::pin(async move { Ok(self.read(ids).await?.iter().map(Checkpoint::from).collect()) })
+    }
+
+    /// Restore checkpoints and fence off older writes at `tick`. A transaction-capable
+    /// store must abort unfinished transactions touching these ids in the same operation.
+    fn recover(&self, ids: Vec<EntityId>, _tick: u64) -> BoxFuture<'_, Result<Vec<SavedEntity>>> {
+        self.read(ids)
+    }
 
     /// Forget removal markers older than this. Returns how many.
     fn forget_removed(&self, older_than: Duration) -> BoxFuture<'_, Result<u64>>;
@@ -349,6 +380,69 @@ pub(crate) mod tests {
             Decision::Aborted,
             "a retried proposal cannot reopen after a restart"
         );
+    }
+
+    pub async fn recovers_only_the_requested_checkpoints(store: &dyn Store) {
+        use transactions::{Decision, Exchange, Proposal, Vote};
+
+        store
+            .write(vec![
+                Change::Save(saved(41, 100, 10)),
+                Change::Save(saved(42, 110, 0)),
+            ])
+            .await
+            .unwrap();
+        let proposal = |name: &str, participants| Proposal {
+            id: name.into(),
+            name: "transfer".into(),
+            participants,
+            body: vec![],
+            expires: 200,
+        };
+        let lookup = Exchange {
+            tick: 120,
+            watching: vec!["recover-target".into(), "unrelated".into()],
+            proposals: vec![
+                proposal("recover-target", vec![41, 42]),
+                proposal("unrelated", vec![2, 3]),
+            ],
+            votes: vec![Vote {
+                proposal: "recover-target".into(),
+                participant: 41,
+                change: Some(saved(41, 120, 7)),
+            }],
+            ..Exchange::default()
+        };
+        store.exchange(lookup.clone()).await.unwrap();
+        let checkpoints = store.locate(vec![41, 44]).await.unwrap();
+        assert_eq!(checkpoints, [Checkpoint::from(&saved(41, 100, 10))]);
+        assert_eq!(
+            store.recover(vec![41, 44], 130).await.unwrap(),
+            [saved(41, 130, 10)]
+        );
+
+        // A write from the failed group cannot replace the state the live group restored.
+        store
+            .write(vec![Change::Save(saved(41, 129, 21))])
+            .await
+            .unwrap();
+        assert_eq!(store.read(vec![41]).await.unwrap(), [saved(41, 130, 10)]);
+        let entries = store
+            .exchange(Exchange {
+                tick: 131,
+                watching: lookup.watching,
+                votes: vec![Vote {
+                    proposal: "recover-target".into(),
+                    participant: 42,
+                    change: Some(saved(42, 131, 3)),
+                }],
+                ..Exchange::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(entries[0].decision, Decision::Aborted);
+        assert_eq!(entries[1].decision, Decision::Pending);
+        assert_eq!(store.read(vec![42]).await.unwrap(), [saved(42, 110, 0)]);
     }
 
     #[test]

@@ -99,4 +99,4 @@ assert_eq!(w.entity(chest).unwrap().get::<Inventory>(), Some(&expected));
 
 `store.entities()` shows what's saved. Restarting right after a change, before `save_every` ticks pass, shows what a crash would lose.
 
-Use the same `save_to` setup to test transactions across groups. Step until the component changes are visible, then call `restart` to check that both sides were saved together. Test a rejection on either side and a handoff while a proposal is pending.
+Use the same `save_to` setup to test transactions across groups. Record `world.transaction_result` on the proposer and step until its callback runs. Call `restart` to check that both sides were saved together. Test a rejection on either side and a handoff while a proposal is pending.

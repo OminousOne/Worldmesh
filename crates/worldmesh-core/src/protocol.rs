@@ -252,6 +252,9 @@ pub struct Assignment {
     /// arrive.
     #[serde(default)]
     pub fake_loss: u8,
+    /// Groups whose heartbeat expired. Old reports and handoffs from them are discarded.
+    #[serde(default)]
+    pub retired_groups: Vec<GroupId>,
 }
 
 /// Every server process -> gateways (-> players), once a second.

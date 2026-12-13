@@ -19,7 +19,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::{info, warn};
 
 use crate::transactions::{Decision, Exchange, Transaction};
-use crate::{BoxFuture, Change, EntityId, SavedEntity, Store};
+use crate::{BoxFuture, Change, Checkpoint, EntityId, SavedEntity, Store};
 
 // Every group can open the same empty database at startup.
 const SCHEMA: &str = "
@@ -151,6 +151,47 @@ async fn write_entities(
         .context("saving entities")
 }
 
+async fn read_entities(
+    client: &impl GenericClient,
+    ids: Vec<EntityId>,
+) -> Result<Vec<SavedEntity>> {
+    let ids: Vec<i64> = ids.into_iter().map(i64::from).collect();
+    let rows = client
+        .query(
+            "SELECT id, kind, x, y, tick, components FROM worldmesh_entities \
+             WHERE id = ANY($1) AND components IS NOT NULL",
+            &[&ids],
+        )
+        .await
+        .context("reading saved entities")?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let Ok(id) = u32::try_from(r.get::<_, i64>(0)) else {
+            continue;
+        };
+        let components = match r.get::<_, Value>(5) {
+            Value::Object(map) => map.into_iter().collect::<BTreeMap<_, _>>(),
+            other => {
+                warn!(
+                    id,
+                    ?other,
+                    "a saved entity's components aren't an object; skipped"
+                );
+                continue;
+            }
+        };
+        out.push(SavedEntity {
+            id,
+            kind: r.get(1),
+            x: r.get(2),
+            y: r.get(3),
+            tick: u64::try_from(r.get::<_, i64>(4)).unwrap_or(0),
+            components,
+        });
+    }
+    Ok(out)
+}
+
 impl Store for PostgresStore {
     fn write(&self, changes: Vec<Change>) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
@@ -182,44 +223,68 @@ impl Store for PostgresStore {
 
     fn read(&self, ids: Vec<EntityId>) -> BoxFuture<'_, Result<Vec<SavedEntity>>> {
         Box::pin(async move {
+            let guard = self.client().await?;
+            read_entities(guard.as_ref().expect("connected"), ids).await
+        })
+    }
+
+    fn locate(&self, ids: Vec<EntityId>) -> BoxFuture<'_, Result<Vec<Checkpoint>>> {
+        Box::pin(async move {
             let ids: Vec<i64> = ids.into_iter().map(i64::from).collect();
             let guard = self.client().await?;
             let rows = guard
                 .as_ref()
                 .expect("connected")
                 .query(
-                    "SELECT id, kind, x, y, tick, components FROM worldmesh_entities \
-                     WHERE id = ANY($1) AND components IS NOT NULL",
+                    "SELECT id, x, y, tick FROM worldmesh_entities
+                 WHERE id = ANY($1) AND components IS NOT NULL",
                     &[&ids],
                 )
-                .await
-                .context("reading saved entities")?;
-            let mut out = Vec::with_capacity(rows.len());
-            for r in rows {
-                let Ok(id) = u32::try_from(r.get::<_, i64>(0)) else {
-                    continue;
-                };
-                let components = match r.get::<_, Value>(5) {
-                    Value::Object(map) => map.into_iter().collect::<BTreeMap<_, _>>(),
-                    other => {
-                        warn!(
-                            id,
-                            ?other,
-                            "a saved entity's components aren't an object; skipped"
-                        );
-                        continue;
-                    }
-                };
-                out.push(SavedEntity {
-                    id,
-                    kind: r.get(1),
-                    x: r.get(2),
-                    y: r.get(3),
-                    tick: u64::try_from(r.get::<_, i64>(4)).unwrap_or(0),
-                    components,
-                });
-            }
-            Ok(out)
+                .await?;
+            Ok(rows
+                .iter()
+                .filter_map(|r| {
+                    Some(Checkpoint {
+                        id: u32::try_from(r.get::<_, i64>(0)).ok()?,
+                        x: r.get(1),
+                        y: r.get(2),
+                        tick: u64::try_from(r.get::<_, i64>(3)).ok()?,
+                    })
+                })
+                .collect())
+        })
+    }
+
+    fn recover(&self, ids: Vec<EntityId>, tick: u64) -> BoxFuture<'_, Result<Vec<SavedEntity>>> {
+        Box::pin(async move {
+            let mut guard = self.client().await?;
+            let db = guard.as_mut().expect("connected").transaction().await?;
+            let participants: Vec<i64> = ids.iter().copied().map(i64::from).collect();
+            // Lock journal rows in the same order as exchange().
+            db.execute(
+                r#"WITH pending AS (
+                    SELECT id FROM worldmesh_transactions WHERE deadline IS NOT NULL
+                    AND participants && $1 ORDER BY id FOR UPDATE
+                )
+                UPDATE worldmesh_transactions t SET deadline = NULL,
+                    record = record || '{"decision":"Aborted","votes":{}}'::jsonb
+                FROM pending WHERE t.id = pending.id"#,
+                &[&participants],
+            )
+            .await?;
+            let tick = i64::try_from(tick)?;
+            db.execute(
+                "WITH existing AS (
+                    SELECT id FROM worldmesh_entities WHERE id = ANY($1)
+                    AND components IS NOT NULL AND tick < $2 ORDER BY id FOR UPDATE
+                )
+                UPDATE worldmesh_entities e SET tick = $2 FROM existing WHERE e.id = existing.id",
+                &[&participants, &tick],
+            )
+            .await?;
+            let saved = read_entities(&db, ids).await?;
+            db.commit().await?;
+            Ok(saved)
         })
     }
 
@@ -400,6 +465,7 @@ mod tests {
         *store.client.lock().await = None; // reconnect, creating the table again
         crate::tests::behaves(&store).await;
         crate::tests::transactions_are_atomic(&store).await;
+        crate::tests::recovers_only_the_requested_checkpoints(&store).await;
         assert!(store.describe().starts_with("postgres://"));
         assert!(!store.describe().contains("secret"));
     }

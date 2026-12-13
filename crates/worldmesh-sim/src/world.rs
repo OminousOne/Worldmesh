@@ -28,7 +28,7 @@ use worldmesh_store::SavedEntity;
 use crate::component::{decode_component, AnyComponent, Bundle, Component, Message, Wire};
 use crate::entity::{Entity, Spawn};
 use crate::me::{Incoming, Me};
-use crate::transaction::{Handler, Participant, TransactionContext};
+use crate::transaction::{Handler, Handlers, Participant, TransactionContext, TransactionOutcome};
 
 /// A feature of a game: registers what it needs on the [`World`].
 pub trait Plugin {
@@ -206,7 +206,7 @@ pub struct World {
     messages: Vec<MessageInfo>,
     kinds: Vec<KindInfo>,
     systems: Vec<SystemInfo>,
-    transactions: HashMap<&'static str, (TypeId, Handler)>,
+    transactions: HashMap<&'static str, Handlers>,
     input: Option<(TypeId, FromJson)>,
     connect: Option<ConnectFn>,
     join: Option<JoinFn>,
@@ -360,11 +360,45 @@ impl World {
         });
         assert!(
             self.transactions
-                .insert(M::NAME, (TypeId::of::<M>(), run))
+                .insert(
+                    M::NAME,
+                    Handlers {
+                        message_type: TypeId::of::<M>(),
+                        prepare: run,
+                        result: None
+                    }
+                )
                 .is_none(),
             "a transaction named {:?} already has a handler",
             M::NAME
         );
+        self
+    }
+
+    /// Handle a final transaction result on the proposer, after any committed edits are
+    /// visible there. Register the proposal with [`Self::transaction`] first.
+    pub fn transaction_result<M: Message>(
+        &mut self,
+        handler: impl Fn(&mut Me<'_>, &M, TransactionOutcome, &TransactionContext<'_>)
+            + Send
+            + Sync
+            + 'static,
+    ) -> &mut Self {
+        let handlers = self
+            .transactions
+            .get_mut(M::NAME)
+            .filter(|handlers| handlers.message_type == TypeId::of::<M>())
+            .expect("register the proposal with world.transaction first");
+        assert!(
+            handlers.result.is_none(),
+            "a transaction named {:?} already has a result handler",
+            M::NAME
+        );
+        handlers.result = Some(Arc::new(move |me, body, outcome, context| {
+            if let Some(message) = codec::from_bytes::<M>(body) {
+                handler(me, &message, outcome, context);
+            }
+        }));
         self
     }
 
@@ -569,7 +603,7 @@ pub struct Rules {
     kinds: Vec<KindInfo>,
     kind_ids: HashMap<String, u16>,
     pub(crate) systems: [Vec<(Option<TypeId>, System)>; 3],
-    pub(crate) transactions: HashMap<&'static str, (TypeId, Handler)>,
+    pub(crate) transactions: HashMap<&'static str, Handlers>,
     input: Option<FromJson>,
     connect: Option<ConnectFn>,
     join: JoinFn,
@@ -580,7 +614,7 @@ impl Rules {
     pub(crate) fn has_transaction<M: Message>(&self) -> bool {
         self.transactions
             .get(M::NAME)
-            .is_some_and(|(ty, _)| *ty == TypeId::of::<M>())
+            .is_some_and(|handlers| handlers.message_type == TypeId::of::<M>())
     }
 
     /// The names behind every id, for clients.

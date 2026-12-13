@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{EntityId, SavedEntity};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Proposal {
     pub id: String,
     pub name: String,
