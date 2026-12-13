@@ -80,6 +80,7 @@ Components and messages derive `Component` / `Message` plus `Serialize, Deserial
 
 `me` dereferences to `Entity`: `me.id`, `me.x`, `me.y`, `me.player`, `me.get::<T>()`, `me.get_mut::<T>()`, `me.has::<T>()`. Move by assigning `me.x`/`me.y`.
 
+- 3D: use `WorldConfig::new_3d(width, height, depth)`, `Spawn::new_3d(kind, x, y, z)`, and `me.z`. Queries use spherical distance. Aim actions with `To::Area3d { x, y, z, r }` and check old positions with `me.position_at_3d(tick)`. See [Building a 3D world](https://ominousone.github.io/Worldmesh/guides/3d-worlds/).
 - Time: `me.tick()`, `me.group()`, `me.kind()`, `me.config()`, `me.trace()`, `me.position_at(tick)`.
 - Inputs (in systems): `for t in me.inputs::<Move>() { t.sub, t.input }`.
 - Change itself: `me.insert(c)`, `me.remove::<T>()`, `me.get_mut::<T>()`, `me.despawn()`.

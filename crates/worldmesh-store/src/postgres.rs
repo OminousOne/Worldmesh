@@ -19,7 +19,10 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::{info, warn};
 
 use crate::transactions::{Decision, Exchange, Transaction};
-use crate::{BoxFuture, Change, Character, Checkpoint, ControlLease, EntityId, SavedEntity, Store};
+use crate::{
+    BoxFuture, Change, Character, Checkpoint, ControlLease, EntityId, EntityLocation, SavedEntity,
+    Store,
+};
 
 // Every group can open the same empty database at startup.
 const SCHEMA: &str = "
@@ -46,6 +49,8 @@ CREATE TABLE IF NOT EXISTS worldmesh_characters (
     tick bigint NOT NULL,
     components jsonb
 );
+ALTER TABLE worldmesh_entities ADD COLUMN IF NOT EXISTS z real NOT NULL DEFAULT 0;
+ALTER TABLE worldmesh_characters ADD COLUMN IF NOT EXISTS z real NOT NULL DEFAULT 0;
 COMMENT ON TABLE worldmesh_entities IS
     'Worldmesh saved entities. components is null for a removed entity (kept a while so a late save cannot bring it back).';
 CREATE TABLE IF NOT EXISTS worldmesh_transactions (
@@ -68,24 +73,24 @@ COMMIT;
 /// Insert or update each entity, unless what's stored is newer (by tick).
 const WRITE: &str = "
 WITH applied AS (
-    INSERT INTO worldmesh_entities (id, kind, x, y, tick, components, account, character_since)
-    SELECT * FROM unnest($1::bigint[], $2::text[], $3::real[], $4::real[], $5::bigint[], $6::jsonb[], $7::text[], $8::bigint[])
+    INSERT INTO worldmesh_entities (id, kind, x, y, tick, components, account, character_since, z)
+    SELECT * FROM unnest($1::bigint[], $2::text[], $3::real[], $4::real[], $5::bigint[], $6::jsonb[], $7::text[], $8::bigint[], $9::real[])
     ON CONFLICT (id) DO UPDATE SET
-        kind = EXCLUDED.kind, x = EXCLUDED.x, y = EXCLUDED.y, tick = EXCLUDED.tick,
+        kind = EXCLUDED.kind, x = EXCLUDED.x, y = EXCLUDED.y, z = EXCLUDED.z, tick = EXCLUDED.tick,
         components = EXCLUDED.components, saved_at = now(),
         account = CASE WHEN EXCLUDED.components IS NULL THEN worldmesh_entities.account ELSE EXCLUDED.account END,
         character_since = CASE WHEN EXCLUDED.components IS NULL THEN worldmesh_entities.character_since ELSE EXCLUDED.character_since END
     WHERE worldmesh_entities.tick < EXCLUDED.tick
-       OR ($9 AND worldmesh_entities.tick = EXCLUDED.tick)
-    RETURNING id, kind, x, y, tick, components, account, character_since
+       OR ($10 AND worldmesh_entities.tick = EXCLUDED.tick)
+    RETURNING id, kind, x, y, tick, components, account, character_since, z
 ), characters AS (
-    INSERT INTO worldmesh_characters (account, character_since, id, kind, x, y, tick, components)
-    SELECT DISTINCT ON (account) account, character_since, id, kind, x, y, tick, components
-    FROM applied WHERE account IS NOT NULL AND id < $10
+    INSERT INTO worldmesh_characters (account, character_since, id, kind, x, y, tick, components, z)
+    SELECT DISTINCT ON (account) account, character_since, id, kind, x, y, tick, components, z
+    FROM applied WHERE account IS NOT NULL AND id < $11
     ORDER BY account, character_since DESC, id DESC, tick DESC
     ON CONFLICT (account) DO UPDATE SET
         character_since = EXCLUDED.character_since, id = EXCLUDED.id, kind = EXCLUDED.kind,
-        x = EXCLUDED.x, y = EXCLUDED.y, tick = EXCLUDED.tick, components = EXCLUDED.components
+        x = EXCLUDED.x, y = EXCLUDED.y, z = EXCLUDED.z, tick = EXCLUDED.tick, components = EXCLUDED.components
     WHERE (worldmesh_characters.character_since, worldmesh_characters.id, worldmesh_characters.tick)
         <= (EXCLUDED.character_since, EXCLUDED.id, EXCLUDED.tick)
 )
@@ -187,6 +192,7 @@ async fn write_entities(
         Vec::with_capacity(n),
         Vec::with_capacity(n),
     );
+    let mut zs = Vec::with_capacity(n);
     let mut accounts = Vec::with_capacity(n);
     let mut character_starts = Vec::with_capacity(n);
     for c in changes {
@@ -203,6 +209,7 @@ async fn write_entities(
                 kinds.push(e.kind);
                 xs.push(e.x);
                 ys.push(e.y);
+                zs.push(e.z);
                 ticks.push(tick);
                 components.push(Some(Value::Object(e.components.into_iter().collect())));
             }
@@ -213,6 +220,7 @@ async fn write_entities(
                 kinds.push(String::new());
                 xs.push(0.0);
                 ys.push(0.0);
+                zs.push(0.0);
                 ticks.push(tick);
                 components.push(None);
             }
@@ -230,6 +238,7 @@ async fn write_entities(
                 &components,
                 &accounts,
                 &character_starts,
+                &zs,
                 &allow_equal,
                 &i64::from(crate::SPAWNED_ID_START),
             ],
@@ -246,7 +255,7 @@ async fn read_entities(
     let ids: Vec<i64> = ids.into_iter().map(i64::from).collect();
     let rows = client
         .query(
-            "SELECT id, kind, x, y, tick, components, account, character_since FROM worldmesh_entities \
+            "SELECT id, kind, x, y, tick, components, account, character_since, z FROM worldmesh_entities \
              WHERE id = ANY($1) AND components IS NOT NULL",
             &[&ids],
         )
@@ -277,6 +286,7 @@ fn decode_saved(r: &tokio_postgres::Row) -> Option<SavedEntity> {
         kind: r.get(1),
         x: r.get(2),
         y: r.get(3),
+        z: r.get(8),
         tick: u64::try_from(r.get::<_, i64>(4)).unwrap_or(0),
         components,
         character,
@@ -294,12 +304,23 @@ impl Store for PostgresStore {
 
     fn index(&self) -> BoxFuture<'_, Result<Vec<(EntityId, f32, f32)>>> {
         Box::pin(async move {
+            Ok(self
+                .index_3d()
+                .await?
+                .into_iter()
+                .map(|(id, x, y, _)| (id, x, y))
+                .collect())
+        })
+    }
+
+    fn index_3d(&self) -> BoxFuture<'_, Result<Vec<EntityLocation>>> {
+        Box::pin(async move {
             let guard = self.client().await?;
             let rows = guard
                 .as_ref()
                 .expect("connected")
                 .query(
-                    "SELECT id, x, y FROM worldmesh_entities \
+                    "SELECT id, x, y, z FROM worldmesh_entities \
                      WHERE components IS NOT NULL AND id >= $1",
                     &[&i64::from(crate::SPAWNED_ID_START)],
                 )
@@ -307,7 +328,14 @@ impl Store for PostgresStore {
                 .context("listing saved entities")?;
             Ok(rows
                 .iter()
-                .filter_map(|r| Some((u32::try_from(r.get::<_, i64>(0)).ok()?, r.get(1), r.get(2))))
+                .filter_map(|r| {
+                    Some((
+                        u32::try_from(r.get::<_, i64>(0)).ok()?,
+                        r.get(1),
+                        r.get(2),
+                        r.get(3),
+                    ))
+                })
                 .collect())
         })
     }
@@ -327,7 +355,7 @@ impl Store for PostgresStore {
                 .as_ref()
                 .expect("connected")
                 .query(
-                    "SELECT id, x, y, tick FROM worldmesh_entities
+                    "SELECT id, x, y, tick, z FROM worldmesh_entities
                  WHERE id = ANY($1) AND components IS NOT NULL",
                     &[&ids],
                 )
@@ -339,6 +367,7 @@ impl Store for PostgresStore {
                         id: u32::try_from(r.get::<_, i64>(0)).ok()?,
                         x: r.get(1),
                         y: r.get(2),
+                        z: r.get(4),
                         tick: u64::try_from(r.get::<_, i64>(3)).ok()?,
                     })
                 })
@@ -390,7 +419,7 @@ impl Store for PostgresStore {
             let mut guard = self.client().await?;
             let db = guard.as_mut().expect("connected").transaction().await?;
             let row = db.query_opt(
-                "SELECT id, kind, x, y, tick, components, account, character_since
+                "SELECT id, kind, x, y, tick, components, account, character_since, z
                  FROM worldmesh_characters WHERE account = $1 AND components IS NOT NULL FOR UPDATE",
                 &[&character.account],
             ).await?;
@@ -616,6 +645,32 @@ mod tests {
         crate::tests::transactions_are_atomic(&store).await;
         crate::tests::recovers_only_the_requested_checkpoints(&store).await;
         crate::tests::account_checkpoints_survive_reuse_of_the_players_id(&store).await;
+        {
+            let guard = store.client().await.unwrap();
+            guard.as_ref().unwrap().batch_execute("
+                ALTER TABLE worldmesh_entities DROP COLUMN z;
+                ALTER TABLE worldmesh_characters DROP COLUMN z;
+                INSERT INTO worldmesh_entities (id, kind, x, y, tick, components)
+                VALUES (12345, 'unit', 2, 3, 1, '{}');
+                INSERT INTO worldmesh_characters (id, kind, x, y, tick, components, account, character_since)
+                VALUES (12345, 'unit', 2, 3, 1, '{}', 'legacy', 0);
+            ").await.unwrap();
+        }
+        *store.client.lock().await = None;
+        assert_eq!(store.read(vec![12345]).await.unwrap()[0].z, 0.0);
+        let legacy = Character {
+            account: "legacy".into(),
+            started_ms: 2,
+        };
+        assert_eq!(
+            store
+                .claim_character(legacy, 12346, 2)
+                .await
+                .unwrap()
+                .unwrap()
+                .z,
+            0.0
+        );
         let active = store.try_control_lease().await.unwrap().unwrap();
         active
             .write(serde_json::json!({"term": 7, "player_next": 513}))

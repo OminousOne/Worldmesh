@@ -11,6 +11,7 @@ A game is a `World`. Build it, then hand it to `worldmesh::run`, which checks it
 let mut world = World::new(WorldConfig {
     width: 64,
     height: 64,
+    depth: 0,
     chunk_size: 8,
     view,
     input_substeps: 16,
@@ -159,7 +160,7 @@ Within a stage, systems run in the order they were registered. Commands and acti
 
 ## `Me`
 
-`Me` is the entity being simulated, and everything game code can do from it. It dereferences to `Entity`, so `me.id`, `me.x`, `me.y`, `me.player`, `me.get::<T>()`, `me.get_mut::<T>()` and `me.has::<T>()` work directly, and `me.x = ...` moves it.
+`Me` is the entity being simulated, and everything game code can do from it. It dereferences to `Entity`, so `me.id`, `me.x`, `me.y`, `me.z`, `me.player`, `me.get::<T>()`, `me.get_mut::<T>()` and `me.has::<T>()` work directly, and `me.x = ...` moves it.
 
 ### Time and identity
 
@@ -171,6 +172,7 @@ Within a stage, systems run in the order they were registered. Commands and acti
 | `config()` | The world's config |
 | `trace()` | The trace of the command or action being handled, or 0 in a system |
 | `position_at(tick)` | Where this entity stood at the end of `tick`. Its current position if `tick` is older than its 20-tick trail. |
+| `position()`, `position_at_3d(tick)` | Current and historical positions as `[x, y, z]` |
 | `inputs::<I>()` | Its player's inputs due this tick, each with its sub-step (`Timed<I>`). Empty outside systems. |
 
 ### Changing itself
@@ -190,7 +192,8 @@ Within a stage, systems run in the order they were registered. Commands and acti
 | `send_reliable(to, action) -> u64` | Sends an action that's sure to land, exactly once: sent again until the target's group confirms it, for up to 5 s. Normally lands on the next tick too. Returns its trace. |
 | `transaction(&[ids], proposal)` | Queues an [atomic exchange](/Worldmesh/concepts/entities-and-actions/#transactions) involving this entity and the named entities. Returns a `Result<(), TransactionError>`. |
 | `emit(event)` | Shows an event to players who can see this entity, and to its own player |
-| `emit_at(x, y, event)` | Shows an event to players who can see (x, y) |
+| `emit_at(x, y, event)` | Shows an event at (x, y) at the entity's z |
+| `emit_at_3d(x, y, z, event)` | Shows an event at an explicit position on all three axes |
 | `emit_involving(event, &[ids])` | Like `emit`, plus these players wherever they are |
 | `spawn(spawn)` | Creates an entity. The orchestrator gives it an id and a group, and it ticks within a tick or two. |
 
@@ -204,13 +207,14 @@ Within a stage, systems run in the order they were registered. Commands and acti
 | `nearby(r)` | Everything this entity knows of within `r` tiles, from both |
 | `find(id)` | What this entity knows of one entity, if anything |
 
-All of these give `Nearby`s, which read only visible components:
+All of these give `Nearby`s, which read only visible components. In a 3D world, queries and `nearby` include z in the distance. Use `Nearby::distance_to_3d(x, y, z)` to measure that distance.
 
 ```rust
 pub struct Nearby<'a> {
     pub id: EntityId,
     pub x: f32,
     pub y: f32,
+    pub z: f32,
     pub group: GroupId,
     pub player: bool,
     /// Exact and current (this group), or from query results.
@@ -250,6 +254,7 @@ pub struct Entity {
     pub id: EntityId,
     pub x: f32,
     pub y: f32,
+    pub z: f32,
     pub player: bool,
     // kind, components
 }
@@ -258,6 +263,7 @@ pub struct Spawn {
     pub kind: String,
     pub x: f32,
     pub y: f32,
+    pub z: f32,
     // extra components
 }
 impl Spawn {
@@ -278,8 +284,10 @@ pub struct Timed<I> {
 
 pub enum To {
     Entity(EntityId),
-    /// Everyone within r of (x, y), except the sender.
+    /// Everyone within r of (x, y) at the sender's z, except the sender.
     Area { x: f32, y: f32, r: f32 },
+    /// Everyone within r of (x, y, z), except the sender.
+    Area3d { x: f32, y: f32, z: f32, r: f32 },
     /// Everyone except the sender.
     Everyone,
 }
@@ -293,6 +301,11 @@ pub struct Incoming {
     /// Passed on by this entity's previous group.
     pub forwarded: bool,
     pub trace: u64,
+    /* private fields */
+}
+
+impl Incoming {
+    fn area_3d(&self) -> Option<([f32; 3], f32)>;
 }
 
 pub struct Facts {
@@ -300,6 +313,7 @@ pub struct Facts {
     pub group: GroupId,
     pub x: f32,
     pub y: f32,
+    pub z: f32,
     pub tick: u64,
 }
 ```

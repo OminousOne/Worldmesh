@@ -81,6 +81,7 @@ pub fn from_player_sequence(id: EntityId, kind: Kind, traced: bool, seq: u64) ->
         group: 0,
         x: 0.0,
         y: 0.0,
+        z: 0.0,
         tick: time::current_tick(),
     };
     Envelope {

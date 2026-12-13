@@ -15,7 +15,7 @@ pub(crate) struct ConnId(pub u64);
 pub(crate) struct LocalSession {
     pub id: EntityId,
     pub owner: SessionOwner,
-    pub at: (f32, f32),
+    pub at: (f32, f32, f32),
     pub kick: Arc<Notify>,
     away_until: Option<u64>,
 }
@@ -23,7 +23,7 @@ pub(crate) struct LocalSession {
 enum Release {
     Working,
     Done {
-        at: (f32, f32),
+        at: (f32, f32, f32),
         left: bool,
         sent: Instant,
     },
@@ -32,7 +32,7 @@ enum Release {
 pub(crate) enum Revoked {
     Begin(Option<LocalSession>),
     Working,
-    Done { at: (f32, f32), left: bool },
+    Done { at: (f32, f32, f32), left: bool },
     Stale,
 }
 
@@ -67,7 +67,7 @@ impl Sessions {
         account: String,
         owner: SessionOwner,
         id: EntityId,
-        at: (f32, f32),
+        at: (f32, f32, f32),
         kick: Arc<Notify>,
     ) -> bool {
         if self.releases.contains_key(&owner) || self.by_account.contains_key(&account) {
@@ -86,7 +86,7 @@ impl Sessions {
         true
     }
 
-    pub fn away(&mut self, account: &str, owner: SessionOwner, at: (f32, f32), until: u64) {
+    pub fn away(&mut self, account: &str, owner: SessionOwner, at: (f32, f32, f32), until: u64) {
         if let Some(session) = self
             .by_account
             .get_mut(account)
@@ -120,7 +120,7 @@ impl Sessions {
         Revoked::Begin(self.by_account.remove(account))
     }
 
-    pub fn released(&mut self, owner: SessionOwner, at: (f32, f32), left: bool) {
+    pub fn released(&mut self, owner: SessionOwner, at: (f32, f32, f32), left: bool) {
         self.releases.insert(
             owner,
             Release::Done {
@@ -147,6 +147,7 @@ impl Sessions {
                         until_ms,
                         x: s.at.0,
                         y: s.at.1,
+                        z: s.at.2,
                     }
                 }),
             })
@@ -219,14 +220,14 @@ mod tests {
         let mut sessions = Sessions::default();
         let old = connection(1, 1, 100);
         let new = connection(1, 2, 101);
-        assert!(sessions.start("ada".into(), old, 7, (3.0, 4.0), kick()));
+        assert!(sessions.start("ada".into(), old, 7, (3.0, 4.0, 5.0), kick()));
         assert!(matches!(
             sessions.revoke("ada", old, 7),
             Revoked::Begin(Some(_))
         ));
-        sessions.released(old, (3.0, 4.0), false);
-        assert!(sessions.start("ada".into(), new, 7, (3.0, 4.0), kick()));
-        sessions.away("ada", old, (0.0, 0.0), 5000);
+        sessions.released(old, (3.0, 4.0, 5.0), false);
+        assert!(sessions.start("ada".into(), new, 7, (3.0, 4.0, 5.0), kick()));
+        sessions.away("ada", old, (0.0, 0.0, 0.0), 5000);
         let reports = sessions.reports();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].owner, new);
@@ -238,7 +239,7 @@ mod tests {
         let mut sessions = Sessions::default();
         let old = connection(1, 2, 100);
         let new = connection(1, 3, 105);
-        assert!(sessions.start("ada".into(), new, 7, (1.0, 2.0), kick()));
+        assert!(sessions.start("ada".into(), new, 7, (1.0, 2.0, 3.0), kick()));
         assert!(matches!(sessions.revoke("ada", old, 7), Revoked::Stale));
         assert_eq!(sessions.reports()[0].owner, new);
     }
@@ -248,23 +249,23 @@ mod tests {
         let mut sessions = Sessions::default();
         let old = connection(1, 1, 100);
         let notify = kick();
-        assert!(sessions.start("ada".into(), old, 7, (3.0, 4.0), notify.clone()));
-        sessions.away("ada", old, (12.0, 9.0), 123);
+        assert!(sessions.start("ada".into(), old, 7, (3.0, 4.0, 5.0), notify.clone()));
+        sessions.away("ada", old, (12.0, 9.0, 20.0), 123);
         assert!(matches!(
             sessions.reports()[0].change,
             SessionChange::Away { until_ms: 123, .. }
         ));
         match sessions.revoke("ada", old, 7) {
             Revoked::Begin(Some(old)) => {
-                assert_eq!(old.at, (12.0, 9.0));
+                assert_eq!(old.at, (12.0, 9.0, 20.0));
                 assert!(Arc::ptr_eq(&old.kick, &notify));
             }
             _ => panic!("the holding gateway releases the entity"),
         }
         assert!(sessions.reports().is_empty());
         assert!(matches!(sessions.revoke("ada", old, 7), Revoked::Working));
-        sessions.released(old, (12.0, 9.0), false);
+        sessions.released(old, (12.0, 9.0, 20.0), false);
         assert!(sessions.drained());
-        assert!(!sessions.start("ada".into(), old, 7, (0.0, 0.0), kick()));
+        assert!(!sessions.start("ada".into(), old, 7, (0.0, 0.0, 0.0), kick()));
     }
 }

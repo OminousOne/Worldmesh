@@ -285,6 +285,7 @@ mod tests {
             group: 2,
             x: 1.5,
             y: 2.5,
+            z: 0.75,
             tick: 99,
         };
         let bytes = vec![0x82, 0xa1, 0x61, 0x01, 0xa1, 0x62, 0xc3];
@@ -312,6 +313,7 @@ mod tests {
                 to: Address::Area {
                     x: 3.0,
                     y: 4.0,
+                    z: 0.75,
                     r: 2.5,
                 },
                 from: facts,
@@ -365,6 +367,7 @@ mod tests {
                     id,
                     x: 12.25 + id as f32,
                     y: 30.5,
+                    z: 0.75,
                     player: id % 2 == 0,
                     kind: 1,
                     parts: parts.clone(),
@@ -374,6 +377,7 @@ mod tests {
                 id: 1,
                 x: 2.0,
                 y: 3.0,
+                z: 0.75,
                 r: 6.0,
                 nearest: 8,
                 target: Some(4),
@@ -382,6 +386,7 @@ mod tests {
             events: vec![EventAt {
                 x: 1.0,
                 y: 2.0,
+                z: 0.75,
                 msg: 4,
                 body: bytes.clone(),
                 involves: vec![1],
@@ -393,6 +398,7 @@ mod tests {
             id: 1,
             x: 2.0,
             y: 3.0,
+            z: 0.75,
             group: 3,
             player: false,
             kind: 0,
@@ -428,6 +434,7 @@ mod tests {
                     id: 7,
                     x: 1.0,
                     y: 2.0,
+                    z: 0.75,
                     player: true,
                     kind: 2,
                     parts: parts.clone(),
@@ -443,6 +450,7 @@ mod tests {
                     id: 1,
                     x: 1.0,
                     y: 2.0,
+                    z: 0.75,
                     group: 3,
                     spatial: 0x8001,
                     player: true,
@@ -453,7 +461,18 @@ mod tests {
                     msg: 4,
                     body: bytes.clone(),
                 }],
-                senses: vec![],
+                senses: [0.0, 9.25]
+                    .into_iter()
+                    .map(|z| SenseDebug {
+                        id: 1,
+                        x: 2.0,
+                        y: 3.0,
+                        z,
+                        r: 6.0,
+                        found: 4,
+                        spatial: vec![0x8001],
+                    })
+                    .collect(),
             }],
         });
         round_trip(&Assignment {
@@ -495,13 +514,14 @@ mod tests {
                 generation: 2,
                 x: 1.0,
                 y: 2.0,
+                z: 0.75,
             },
         });
         round_trip(&SpawnReceipt { tick: 9 });
         round_trip(&Heartbeat {
             role: "group".into(),
             id: 3,
-            entities: vec![(1, 2.0, 3.0)],
+            entities: vec![(1, 2.0, 3.0, 4.0)],
             groups: vec![3, 4],
             draining: true,
             departed: false,

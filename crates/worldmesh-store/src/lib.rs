@@ -37,6 +37,9 @@ pub use saver::Saver;
 /// An entity's id (the same as `worldmesh_core::protocol::EntityId`).
 pub type EntityId = u32;
 
+/// The position of a saved entity, as (id, x, y, z).
+pub type EntityLocation = (EntityId, f32, f32, f32);
+
 /// Entities a game spawns have ids from here up; players' entities have ids below it (the same
 /// as `worldmesh_core::protocol::SPAWNED_ID_START`, checked by a test in `worldmesh`).
 pub const SPAWNED_ID_START: EntityId = 1 << 31;
@@ -59,6 +62,8 @@ pub struct SavedEntity {
     pub kind: String,
     pub x: f32,
     pub y: f32,
+    #[serde(default)]
+    pub z: f32,
     /// The tick it was saved on: a write older than what's stored is ignored.
     pub tick: u64,
     /// Every component, by name, as JSON.
@@ -74,6 +79,7 @@ pub struct Checkpoint {
     pub id: EntityId,
     pub x: f32,
     pub y: f32,
+    pub z: f32,
     pub tick: u64,
 }
 
@@ -83,6 +89,7 @@ impl From<&SavedEntity> for Checkpoint {
             id: saved.id,
             x: saved.x,
             y: saved.y,
+            z: saved.z,
             tick: saved.tick,
         }
     }
@@ -136,6 +143,24 @@ pub trait Store: Send + Sync + 'static {
     /// a player claims it, so players' entities (ids below [`SPAWNED_ID_START`]) are left out.
     /// [`Store::read`] still returns them by id.
     fn index(&self) -> BoxFuture<'_, Result<Vec<(EntityId, f32, f32)>>>;
+
+    /// The startup index with all three coordinates. Stores can override this to list only
+    /// positions without reading the entity contents.
+    fn index_3d(&self) -> BoxFuture<'_, Result<Vec<EntityLocation>>> {
+        Box::pin(async move {
+            let mut locations = Vec::new();
+            for batch in self.index().await?.chunks(500) {
+                let ids = batch.iter().map(|&(id, ..)| id).collect();
+                locations.extend(
+                    self.read(ids)
+                        .await?
+                        .into_iter()
+                        .map(|e| (e.id, e.x, e.y, e.z)),
+                );
+            }
+            Ok(locations)
+        })
+    }
 
     /// These entities, as saved. Ones that were never saved, or were removed, are left out.
     fn read(&self, ids: Vec<EntityId>) -> BoxFuture<'_, Result<Vec<SavedEntity>>>;
@@ -235,6 +260,7 @@ pub(crate) mod tests {
             kind: "bot".into(),
             x: 1.5,
             y: -2.25,
+            z: 4.75,
             tick,
             components: BTreeMap::from([
                 ("health".to_string(), json!({ "hp": hp, "max": 100 })),
@@ -267,6 +293,11 @@ pub(crate) mod tests {
         got.sort_by_key(|(id, _)| *id);
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].1, saved(a, 100, 50), "kept the newer one, exactly");
+        assert!(store
+            .index_3d()
+            .await
+            .unwrap()
+            .contains(&(a, 1.5, -2.25, 4.75)));
         // A player's entity is saved and reads back, but it isn't in the index: nobody holds
         // somebody's character until they claim it.
         store
@@ -561,10 +592,10 @@ pub(crate) mod tests {
     fn legacy_checkpoints_have_no_account_to_claim() {
         let mut row = serde_json::to_value(saved(7, 100, 42)).unwrap();
         row.as_object_mut().unwrap().remove("character");
-        assert!(serde_json::from_value::<SavedEntity>(row)
-            .unwrap()
-            .character
-            .is_none());
+        row.as_object_mut().unwrap().remove("z");
+        let loaded: SavedEntity = serde_json::from_value(row).unwrap();
+        assert!(loaded.character.is_none());
+        assert_eq!(loaded.z, 0.0);
     }
 
     #[test]

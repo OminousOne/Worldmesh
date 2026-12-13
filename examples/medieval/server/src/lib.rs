@@ -31,6 +31,7 @@ pub fn config() -> WorldConfig {
     WorldConfig {
         width: MAP_WIDTH,
         height: MAP_HEIGHT,
+        depth: 0,
         chunk_size: 8,
         // A 2:1 isometric screen of about 2048 x 1152 px around the player.
         view: ViewShape::Iso {

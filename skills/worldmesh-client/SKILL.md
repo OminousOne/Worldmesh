@@ -85,3 +85,5 @@ The gateway needs `--allow-debug` for scaling, fake lag and fake loss. Never in 
 - [ ] Draw with `positionOf`, not `state.x/y`.
 - [ ] Inputs sent on change only; prediction rules match the server bit for bit.
 - [ ] Handle `removed` (entities leave view) and reconnects (`welcome` fires again).
+
+For a 3D world, use the z coordinate from snapshots and `client.positionOf(id)`. Prediction rules read z from `fromServer` and return it from `position`. See [Building a 3D world](https://ominousone.github.io/Worldmesh/guides/3d-worlds/).

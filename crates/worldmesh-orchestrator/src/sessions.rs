@@ -35,6 +35,8 @@ struct Entry {
     join: Option<JoinRequest>,
     x: f32,
     y: f32,
+    #[serde(default)]
+    z: f32,
     attached: bool,
     until_ms: Option<u64>,
     release: Option<Release>,
@@ -84,6 +86,7 @@ impl Directory {
         if entry.join.is_none() {
             entry.x = join.x;
             entry.y = join.y;
+            entry.z = join.z;
             entry.join = Some(join.clone());
         }
         true
@@ -153,16 +156,16 @@ impl Orchestrator {
                     self.checkpoint_dirty = true;
                 }
             }
-            SessionChange::Away { until_ms, x, y } => {
+            SessionChange::Away { until_ms, x, y, z } => {
                 if entry.release.is_none() && (!entry.attached || entry.until_ms != Some(until_ms))
                 {
                     entry.attached = true;
                     entry.until_ms = Some(until_ms);
-                    (entry.x, entry.y) = (x, y);
+                    (entry.x, entry.y, entry.z) = (x, y, z);
                     self.checkpoint_dirty = true;
                 }
             }
-            SessionChange::Released { x, y } => {
+            SessionChange::Released { x, y, z } => {
                 if let Some(release) = entry.release {
                     let id = entry.id;
                     match release {
@@ -181,7 +184,7 @@ impl Orchestrator {
                             entry.generation += 1;
                             entry.attached = false;
                             entry.until_ms = Some(time::world_ms() + CLAIM_MS);
-                            (entry.x, entry.y) = (x, y);
+                            (entry.x, entry.y, entry.z) = (x, y, z);
                             let rebind = |join: &mut JoinRequest| {
                                 join.gateway = next.gateway;
                                 join.owner = Some(next);
@@ -219,8 +222,10 @@ impl Orchestrator {
                 } else if entry.start == Some(SessionStart::Saved) {
                     if let Some(store) = &self.store {
                         let found = store.locate(vec![id]).await?;
-                        self.place_saved(found.into_iter().map(|c| (c.id, c.x, c.y)).collect())
-                            .await?;
+                        self.place_saved(
+                            found.into_iter().map(|c| (c.id, c.x, c.y, c.z)).collect(),
+                        )
+                        .await?;
                     }
                 }
             }
@@ -290,6 +295,7 @@ impl Orchestrator {
                     join: None,
                     x: 0.0,
                     y: 0.0,
+                    z: 0.0,
                     attached: false,
                     until_ms: Some(now + CLAIM_MS),
                     release: None,
@@ -333,7 +339,7 @@ impl Orchestrator {
                 .expect("claim recorded");
             if let Some(c) = restored {
                 entry.start = Some(SessionStart::Saved);
-                (entry.x, entry.y) = (c.x, c.y);
+                (entry.x, entry.y, entry.z) = (c.x, c.y, c.z);
                 self.players.insert(
                     id,
                     PlayerJoin {
@@ -342,7 +348,7 @@ impl Orchestrator {
                         last_join: Instant::now(),
                     },
                 );
-                self.place_saved(vec![(id, c.x, c.y)]).await?;
+                self.place_saved(vec![(id, c.x, c.y, c.z)]).await?;
             } else {
                 entry.start = Some(SessionStart::Fresh);
             }
@@ -354,10 +360,10 @@ impl Orchestrator {
             .accounts
             .get(&account)
             .expect("claim recorded");
-        let (x, y) = self
+        let (x, y, z) = self
             .members
             .get(&id)
-            .map_or((entry.x, entry.y), |&(_, x, y)| (x, y));
+            .map_or((entry.x, entry.y, entry.z), |&(_, x, y, z)| (x, y, z));
         let start = match entry.start.expect("placement selected") {
             SessionStart::Fresh if entry.join.is_some() => SessionStart::Live,
             start => start,
@@ -372,6 +378,7 @@ impl Orchestrator {
                 generation,
                 x,
                 y,
+                z,
             },
         )
         .await;

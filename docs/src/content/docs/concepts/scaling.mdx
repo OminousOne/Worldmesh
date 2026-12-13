@@ -22,7 +22,7 @@ Try both. This is the orchestrator's own splitting logic, running on 130 entitie
 
 Raising it starts new groups on the group processes running the fewest. Once they're up, the orchestrator re-splits every entity and tells each group which ones to release:
 
-1. Sort the entities along a [Hilbert curve](https://en.wikipedia.org/wiki/Hilbert_curve): a path through every tile that keeps neighbors close together.
+1. Sort the entities by position. A Hilbert curve orders 2D tiles, and Morton order groups nearby tiles on all three axes in 3D.
 2. Cut the sorted list into equal runs, one per group. Each group gets the same number of entities, in a compact patch.
 3. Give each run to the group that already holds most of it, so as few entities as possible move. Adding a fourth group to three moves about a quarter of them.
 
@@ -41,7 +41,7 @@ The new group simulates it from the next tick, never repeating a tick the old gr
 
 ## Changing the number of cells
 
-Cells own equal runs of chunks along a Hilbert curve, so each cell's area is compact. Changing the count re-splits the runs. Nothing is handed off: groups send their next reports to the new owners, and cells rebuild everything from the reports every tick anyway.
+Cells own runs of chunks ordered the same way as positions, so each cell gets a compact region. Changing the count re-splits the runs. Nothing is handed off: groups send their next reports to the new owners, and cells rebuild everything from the reports every tick anyway.
 
 ## When a process dies
 

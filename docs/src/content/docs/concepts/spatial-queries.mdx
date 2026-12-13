@@ -30,6 +30,8 @@ for s in me.sensed() {
 
 Results list other groups' entities only, since your own group's are already exact. They're dropped after a second: query again when you need fresher ones. The medieval example's bots query every 200 ms, staggered by id so they don't all query on the same tick.
 
+In 3D, the query uses a sphere and results also include `s.z`. [Building a 3D world](/Worldmesh/guides/3d-worlds/)
+
 ## Using what you know
 
 Two helpers combine both sources:

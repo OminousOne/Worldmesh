@@ -25,8 +25,10 @@ use crate::world::{Category, Lifecycle, Rules};
 pub enum To {
     /// One entity, wherever it is.
     Entity(EntityId),
-    /// Every entity within `r` tiles of (x, y), except the sender.
+    /// Every entity within `r` tiles of (x, y) at the sender's z, except the sender.
     Area { x: f32, y: f32, r: f32 },
+    /// Every entity within `r` tiles of (x, y, z), except the sender.
+    Area3d { x: f32, y: f32, z: f32, r: f32 },
     /// Every entity in the world, except the sender.
     Everyone,
 }
@@ -46,12 +48,20 @@ pub struct Incoming {
     pub from: Facts,
     /// Sent to an area this entity stands in, rather than to it directly.
     pub area: Option<(f32, f32, f32)>,
+    pub(crate) area_z: f32,
     /// Sent to everyone.
     pub everyone: bool,
     /// Passed on by this entity's previous group after a handoff.
     pub forwarded: bool,
     /// The same for everything one action led to (for tracing it in the debug view).
     pub trace: u64,
+}
+
+impl Incoming {
+    /// The center and radius of an area action, if it was sent to an area.
+    pub fn area_3d(&self) -> Option<([f32; 3], f32)> {
+        self.area.map(|(x, y, r)| ([x, y, self.area_z], r))
+    }
 }
 
 /// A spatial query: which entities are within a radius, in any group. `me.query(6.0)` is the
@@ -118,6 +128,7 @@ pub struct Nearby<'a> {
     pub id: EntityId,
     pub x: f32,
     pub y: f32,
+    pub z: f32,
     pub group: GroupId,
     pub player: bool,
     /// In this entity's own group (so exact and current).
@@ -155,6 +166,13 @@ impl<'a> Nearby<'a> {
     pub fn distance_to(&self, x: f32, y: f32) -> f32 {
         ((self.x - x).powi(2) + (self.y - y).powi(2)).sqrt()
     }
+
+    /// The distance to a point in the world, using the world's active axes.
+    pub fn distance_to_3d(&self, x: f32, y: f32, z: f32) -> f32 {
+        self.rules
+            .config
+            .distance([self.x, self.y, self.z], [x, y, z])
+    }
 }
 
 impl std::fmt::Debug for Nearby<'_> {
@@ -163,6 +181,7 @@ impl std::fmt::Debug for Nearby<'_> {
             .field("id", &self.id)
             .field("x", &self.x)
             .field("y", &self.y)
+            .field("z", &self.z)
             .field("kind", &self.kind())
             .field("group", &self.group)
             .field("local", &self.local)
@@ -285,13 +304,19 @@ impl<'a> Me<'a> {
     /// older than its recent trail). Judge an action by where the target was when it was
     /// sent, not where it is when it lands.
     pub fn position_at(&self, tick: u64) -> (f32, f32) {
+        let [x, y, _] = self.position_at_3d(tick);
+        (x, y)
+    }
+
+    /// Where this entity stood at the end of tick `tick`, including z.
+    pub fn position_at_3d(&self, tick: u64) -> [f32; 3] {
         self.meta
             .trail
             .iter()
             .rev()
             .find(|(t, ..)| *t <= tick)
-            .map(|&(_, x, y)| (x, y))
-            .unwrap_or((self.entity.x, self.entity.y))
+            .map(|&(_, point)| point)
+            .unwrap_or_else(|| self.entity.position())
     }
 
     /// This entity's player's inputs due this tick, in order, each with the sub-step it takes
@@ -377,6 +402,7 @@ impl<'a> Me<'a> {
             group: self.group,
             x: self.entity.x,
             y: self.entity.y,
+            z: self.entity.z,
             tick: self.tick,
         };
         let trace = if self.trace != 0 {
@@ -386,7 +412,13 @@ impl<'a> Me<'a> {
         };
         let to = match to {
             To::Entity(id) => Address::Entity { id },
-            To::Area { x, y, r } => Address::Area { x, y, r },
+            To::Area { x, y, r } => Address::Area {
+                x,
+                y,
+                z: self.entity.z,
+                r,
+            },
+            To::Area3d { x, y, z, r } => Address::Area { x, y, z, r },
             To::Everyone => Address::Everyone,
         };
         let env = Envelope {
@@ -404,7 +436,7 @@ impl<'a> Me<'a> {
         trace
     }
 
-    fn push_event<E: Message>(&mut self, x: f32, y: f32, event: E, involves: Vec<EntityId>) {
+    fn push_event<E: Message>(&mut self, [x, y, z]: [f32; 3], event: E, involves: Vec<EntityId>) {
         let Some(msg) = self.message_id::<E>(Category::Event) else {
             return;
         };
@@ -412,6 +444,7 @@ impl<'a> Me<'a> {
             self.requests.events.push(EventAt {
                 x,
                 y,
+                z,
                 msg,
                 body,
                 involves,
@@ -421,22 +454,25 @@ impl<'a> Me<'a> {
 
     /// Show an event to the players who can see this entity (and to its own player).
     pub fn emit<E: Message>(&mut self, event: E) {
-        let (x, y, id) = (self.entity.x, self.entity.y, self.entity.id);
-        self.push_event(x, y, event, vec![id]);
+        self.push_event(self.entity.position(), event, vec![self.entity.id]);
     }
 
-    /// Show an event to the players who can see (x, y).
+    /// Show an event to the players who can see (x, y) at this entity's z.
     pub fn emit_at<E: Message>(&mut self, x: f32, y: f32, event: E) {
-        self.push_event(x, y, event, Vec::new());
+        self.emit_at_3d(x, y, self.entity.z, event);
+    }
+
+    /// Show an event to the players who can see (x, y, z).
+    pub fn emit_at_3d<E: Message>(&mut self, x: f32, y: f32, z: f32, event: E) {
+        self.push_event([x, y, z], event, Vec::new());
     }
 
     /// Like [`Me::emit`], and also to these players wherever they are (say, whoever caused
     /// it, so they see the result even if it landed off their screen).
     pub fn emit_involving<E: Message>(&mut self, event: E, players: &[EntityId]) {
-        let (x, y, id) = (self.entity.x, self.entity.y, self.entity.id);
         let mut involves = players.to_vec();
-        involves.push(id);
-        self.push_event(x, y, event, involves);
+        involves.push(self.entity.id);
+        self.push_event(self.entity.position(), event, involves);
     }
 
     /// Ask the spatial layer who's near, in any group. The answer arrives by the next tick
@@ -455,11 +491,12 @@ impl<'a> Me<'a> {
                 })
                 .collect()
         });
-        let (id, x, y) = (self.entity.id, self.entity.x, self.entity.y);
+        let [x, y, z] = self.entity.position();
         self.requests.queries.push(SenseQuery {
-            id,
+            id: self.entity.id,
             x,
             y,
+            z,
             r: q.r,
             nearest: q.nearest,
             target: q.target,
@@ -472,6 +509,7 @@ impl<'a> Me<'a> {
             id: e.id,
             x: e.x,
             y: e.y,
+            z: e.z,
             group: self.group,
             player: e.player,
             local: true,
@@ -486,6 +524,7 @@ impl<'a> Me<'a> {
             id: s.id,
             x: s.x,
             y: s.y,
+            z: s.z,
             group: s.group,
             player: s.player,
             local: false,
@@ -513,10 +552,10 @@ impl<'a> Me<'a> {
     /// Every entity within `r` tiles that this entity knows of: its own group's (exact) and
     /// other groups' from the latest answer.
     pub fn nearby(&self, r: f32) -> Vec<Nearby<'a>> {
-        let (x, y) = (self.entity.x, self.entity.y);
+        let [x, y, z] = self.entity.position();
         self.local()
             .chain(self.sensed())
-            .filter(|n| n.distance_to(x, y) <= r)
+            .filter(|n| n.distance_to_3d(x, y, z) <= r)
             .collect()
     }
 
@@ -543,6 +582,7 @@ impl<'a> Me<'a> {
                 id: 0,
                 x: spawn.x,
                 y: spawn.y,
+                z: spawn.z,
                 player: false,
                 kind,
                 parts,

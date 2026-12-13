@@ -50,7 +50,7 @@ More handlers can be added later with `client.listen(handlers)`, and listeners f
 | --- | --- |
 | `connect()`, `close()` | Opens and closes the connection |
 | `me` | Your entity's id (-1 until the welcome) |
-| `entities` | `Map<id, Tracked<V>>`: `state` (the newest `SnapshotEntity`: `id`, `x`, `y`, `group`, `spatial`, `player`, `kind`, `view`), `samples`, `lastSeen` |
+| `entities` | `Map<id, Tracked<V>>`: `state` (the newest `SnapshotEntity`: `id`, `x`, `y`, optional `z`, `group`, `spatial`, `player`, `kind`, `view`), `samples`, `lastSeen` |
 | `positionOf(id, renderTime?)` | Where to draw an entity this frame: yours predicted, others interpolated |
 | `frame(dtMs)` | Call every frame (advances prediction) |
 | `renderTime()`, `serverClock()` | The server time others are drawn at (ms); the server's tick (fractional) |
@@ -74,7 +74,7 @@ interface PredictionRules<S, I, V> {
   fromServer(entity: SnapshotEntity<V>, held: I): S;
   /** One tick, or its first `untilSub` sub-steps: exactly your server's movement. */
   simulateTick(state: S, changes: Timed<I>[], untilSub?: number): S;
-  position(state: S): { x: number; y: number };
+  position(state: S): Position;
   /** Default: whether it equals `idle`. */
   isIdle?(input: I): boolean;
 }
@@ -86,9 +86,9 @@ interface PredictionRules<S, I, V> {
 | --- | --- |
 | `SnapshotDecoder`, `isCompact` | Decoding snapshots yourself |
 | `Predictor` | Predicting without the client |
-| `sampleAt(samples, t)` | A position between two samples, as `positionOf` draws others |
+| `sampleAt(samples, t)` | A position between two samples, as `positionOf` draws others. Interpolates z when present. |
 | `isSpatial(id)` | Whether a process id is a Spatial Layer Cell's |
-| Protocol types | `Welcome`, `Schema`, `Snapshot`, `SnapshotEntity`, `GameEvent`, `Named`, `Assignment`, `ProcessStats`, `SenseDebug`, `BusMsg`, `StreamMsg`, `WorldConfig`, `ViewShape`, `DebugCommand`, `ClientMsg`, `ServerMsg` |
+| Protocol types | `Position`, `Welcome`, `Schema`, `Snapshot`, `SnapshotEntity`, `GameEvent`, `Named`, `Assignment`, `ProcessStats`, `SenseDebug`, `BusMsg`, `StreamMsg`, `WorldConfig`, `ViewShape`, `DebugCommand`, `ClientMsg`, `ServerMsg` |
 
 ## `@worldmesh/debug`
 

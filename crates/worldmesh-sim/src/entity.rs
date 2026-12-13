@@ -18,6 +18,7 @@ pub struct Entity {
     /// Position in tiles. Where it stands decides who can see it.
     pub x: f32,
     pub y: f32,
+    pub z: f32,
     /// Controlled by a connected player.
     pub player: bool,
     pub(crate) character: Option<Character>,
@@ -26,16 +27,21 @@ pub struct Entity {
 }
 
 impl Entity {
-    pub(crate) fn new(id: EntityId, x: f32, y: f32, player: bool, kind: u16) -> Self {
+    pub(crate) fn new(id: EntityId, [x, y, z]: [f32; 3], player: bool, kind: u16) -> Self {
         Self {
             id,
             x,
             y,
+            z,
             player,
             character: None,
             kind,
             components: Vec::new(),
         }
+    }
+
+    pub fn position(&self) -> [f32; 3] {
+        [self.x, self.y, self.z]
     }
 
     /// The kind's id (its name: [`Rules::kind_name`], or `Me::kind`).
@@ -96,6 +102,7 @@ impl std::fmt::Debug for Entity {
             .field("id", &self.id)
             .field("x", &self.x)
             .field("y", &self.y)
+            .field("z", &self.z)
             .field("player", &self.player)
             .field("kind", &self.kind)
             .field("components", &self.component_names())
@@ -110,15 +117,22 @@ pub struct Spawn {
     pub kind: String,
     pub x: f32,
     pub y: f32,
+    pub z: f32,
     pub(crate) with: Bundle,
 }
 
 impl Spawn {
     pub fn new(kind: &str, x: f32, y: f32) -> Self {
+        Self::new_3d(kind, x, y, 0.0)
+    }
+
+    /// Spawn at (x, y, z) in a 3D world.
+    pub fn new_3d(kind: &str, x: f32, y: f32, z: f32) -> Self {
         Self {
             kind: kind.to_string(),
             x,
             y,
+            z,
             with: Bundle::new(),
         }
     }
@@ -142,8 +156,8 @@ pub(crate) struct Meta {
     /// player's commands (numbered by the gateway) and their entity's actions (numbered by
     /// the entity) can share a number, hence the flag.
     pub recent: Handled<(EntityId, u64, bool)>,
-    /// Where it stood at the end of recent ticks: (tick, x, y).
-    pub trail: Vec<(u64, f32, f32)>,
+    /// Where it stood at the end of recent ticks.
+    pub trail: Vec<(u64, [f32; 3])>,
     /// A player's inputs not simulated yet: (tick, sub-step, sequence number, input). Only the
     /// owning group hears a player's inputs, so they travel with the entity on a handoff.
     pub pending: Vec<(u64, u8, u64, serde_bytes::ByteBuf)>,
@@ -181,6 +195,7 @@ struct WireRecord {
     id: EntityId,
     x: f32,
     y: f32,
+    z: f32,
     player: bool,
     kind: u16,
     parts: Vec<Part>,
@@ -197,6 +212,7 @@ impl Record {
             id: e.id,
             x: e.x,
             y: e.y,
+            z: e.z,
             player: e.player,
             kind: e.kind,
             parts,
@@ -208,7 +224,7 @@ impl Record {
 
     pub(crate) fn decode(rules: &Rules, bytes: &[u8]) -> Option<Self> {
         let w: WireRecord = worldmesh_core::codec::from_bytes(bytes)?;
-        let mut entity = Entity::new(w.id, w.x, w.y, w.player, w.kind);
+        let mut entity = Entity::new(w.id, [w.x, w.y, w.z], w.player, w.kind);
         entity.character = w.character;
         for (id, bytes) in &w.parts {
             entity.put(rules.decode_component(*id, bytes)?);

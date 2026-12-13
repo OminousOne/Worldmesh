@@ -14,7 +14,7 @@
 // Inputs are "what's held from now on" (a direction, buttons): the latest one stays in effect
 // until the next.
 
-import type { SnapshotEntity } from './protocol.ts';
+import type { Position, SnapshotEntity } from './protocol.ts';
 
 /** An input and the sub-step of its tick it takes effect at. */
 export type Timed<I> = { sub: number; input: I };
@@ -31,7 +31,7 @@ export interface PredictionRules<S, I, V = unknown> {
    *  ticks. Must match the server's movement system exactly. */
   simulateTick(state: S, changes: Timed<I>[], untilSub?: number): S;
   /** Where `state` is, in tiles. */
-  position(state: S): { x: number; y: number };
+  position(state: S): Position;
   /** Whether holding `input` means standing still (default: it is `idle`). Used to adjust the
    *  lead where it can't be seen. */
   isIdle?(input: I): boolean;
@@ -75,7 +75,7 @@ export class Predictor<S, I, V = unknown> {
   private predTick = -1;
   private state: S | undefined;
   /** Predicted position after each recent tick, to compare with the server's. */
-  private history = new Map<number, { x: number; y: number }>();
+  private history = new Map<number, Position>();
   /** Inputs sent that the server hasn't simulated past yet, in time order. */
   private sent: { tick: number; sub: number; input: I }[] = [];
   /** The input held before the first of `sent`. */
@@ -84,7 +84,7 @@ export class Predictor<S, I, V = unknown> {
   private wanted: I;
   private lastChangeAt = 0;
   /** Visual offset left over from a correction; decays to zero so corrections glide. */
-  private smooth = { x: 0, y: 0 };
+  private smooth = { x: 0, y: 0, z: 0 };
 
   private rules: PredictionRules<S, I, V>;
 
@@ -128,7 +128,7 @@ export class Predictor<S, I, V = unknown> {
     this.sent = [];
     this.inFlight = [];
     this.base = this.wanted;
-    this.smooth.x = this.smooth.y = 0;
+    this.smooth.x = this.smooth.y = this.smooth.z = 0;
   }
 
   /** You want `input` from now on. Returns when to send it for: the next sub-step on your
@@ -197,7 +197,7 @@ export class Predictor<S, I, V = unknown> {
       return;
     }
     const mine = this.history.get(tick);
-    const error = mine ? Math.hypot(mine.x - entity.x, mine.y - entity.y) : Infinity;
+    const error = mine ? Math.hypot(mine.x - entity.x, mine.y - entity.y, (mine.z ?? 0) - (entity.z ?? 0)) : Infinity;
     if (error <= CORRECTION_EPSILON) return; // the prediction was right
 
     // Wrong: take the server's state for that tick and replay every tick after it.
@@ -207,7 +207,7 @@ export class Predictor<S, I, V = unknown> {
     const end = this.predTick;
     restart();
     while (this.predTick < end) this.simulateNext();
-    this.glide(before, this.rawPosition());
+    if (!this.glide(before, this.rawPosition())) this.smooth.x = this.smooth.y = this.smooth.z = 0;
   }
 
   /** Every frame: adjust the lead and simulate up to your entity's clock. */
@@ -215,16 +215,20 @@ export class Predictor<S, I, V = unknown> {
     const decay = Math.exp(-dtMs / SMOOTH_MS);
     this.smooth.x *= decay;
     this.smooth.y *= decay;
+    this.smooth.z *= decay;
     if (!this.enabled) return;
     this.easeLead(dtMs);
     this.advance();
   }
 
   /** Where to draw your entity this frame (undefined when not predicting). */
-  position(): { x: number; y: number } | undefined {
+  position(): Position | undefined {
     if (!this.enabled) return undefined;
     const p = this.rawPosition();
-    return p && { x: p.x + this.smooth.x, y: p.y + this.smooth.y };
+    if (!p) return undefined;
+    const position: Position = { x: p.x + this.smooth.x, y: p.y + this.smooth.y };
+    if (p.z !== undefined) position.z = p.z + this.smooth.z;
+    return position;
   }
 
   /** Your predicted state after the last simulated tick. */
@@ -270,20 +274,23 @@ export class Predictor<S, I, V = unknown> {
   }
 
   /** Where your entity is on its clock: part way into the tick after the last simulated one. */
-  private rawPosition(): { x: number; y: number } | undefined {
+  private rawPosition(): Position | undefined {
     if (this.predTick < 0 || !this.state) return undefined;
     const frac = Math.min(1, Math.max(0, this.clock() - this.predTick));
     return this.rules.position(this.rules.simulateTick(this.state, this.changesIn(this.predTick + 1), frac * this.substeps));
   }
 
   /** Glide from where it was drawn to where it is now, instead of jumping (but snap on big jumps). */
-  private glide(before: { x: number; y: number } | undefined, after: { x: number; y: number } | undefined) {
-    if (before && after && Math.hypot(before.x - after.x, before.y - after.y) < SNAP_DISTANCE) {
-      this.smooth.x += before.x - after.x;
-      this.smooth.y += before.y - after.y;
-    } else {
-      this.smooth.x = this.smooth.y = 0;
-    }
+  private glide(before: Position | undefined, after: Position | undefined): boolean {
+    if (!before || !after) return false;
+    const dx = before.x - after.x;
+    const dy = before.y - after.y;
+    const dz = (before.z ?? 0) - (after.z ?? 0);
+    if (Math.hypot(dx, dy, dz) >= SNAP_DISTANCE) return false;
+    this.smooth.x += dx;
+    this.smooth.y += dy;
+    this.smooth.z += dz;
+    return true;
   }
 
   /** Move the lead toward its target. Raising is urgent (every input sent with the old lead
@@ -295,11 +302,7 @@ export class Predictor<S, I, V = unknown> {
       const before = this.rawPosition();
       this.lead = this.leadTarget;
       this.advance();
-      const after = this.rawPosition();
-      if (before && after && Math.hypot(before.x - after.x, before.y - after.y) < SNAP_DISTANCE) {
-        this.smooth.x += before.x - after.x;
-        this.smooth.y += before.y - after.y;
-      }
+      this.glide(before, this.rawPosition());
     } else if (this.leadTarget < this.lead) {
       const idle = this.rules.isIdle ?? ((i: I) => i === this.rules.idle);
       const moving = this.sent.some((c) => c.tick > this.predTick) || !idle(this.heldAfter(this.predTick));

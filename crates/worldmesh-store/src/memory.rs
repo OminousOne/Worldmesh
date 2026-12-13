@@ -102,10 +102,21 @@ impl Store for MemoryStore {
     fn index(&self) -> BoxFuture<'_, Result<Vec<(EntityId, f32, f32)>>> {
         Box::pin(async move {
             Ok(self
+                .index_3d()
+                .await?
+                .into_iter()
+                .map(|(id, x, y, _)| (id, x, y))
+                .collect())
+        })
+    }
+
+    fn index_3d(&self) -> BoxFuture<'_, Result<Vec<crate::EntityLocation>>> {
+        Box::pin(async move {
+            Ok(self
                 .entities()
                 .into_iter()
                 .filter(|e| e.id >= crate::SPAWNED_ID_START)
-                .map(|e| (e.id, e.x, e.y))
+                .map(|e| (e.id, e.x, e.y, e.z))
                 .collect())
         })
     }

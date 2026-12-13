@@ -12,6 +12,8 @@ pub struct WorldConfig {
     /// World size in tiles. Positions are f32 in 0..width and 0..height.
     pub width: u32,
     pub height: u32,
+    /// Size along z. Zero selects 2D.
+    pub depth: u32,
     /// Chunk side in tiles: the unit of area a Spatial Layer Cell owns.
     pub chunk_size: u32,
     /// What a player can see around them.
@@ -26,10 +28,12 @@ pub enum ViewShape {
     /// A screen rectangle in 2:1 isometric:
     /// |dx - dy| <= half_w and |dx + dy| <= half_h.
     Iso { half_w: f32, half_h: f32 },
+    /// |dx| <= half_w, |dy| <= half_h, and |dz| <= half_d.
+    Box { half_w: f32, half_h: f32, half_d: f32 },
 }
 ```
 
-`WorldConfig::default()` is 64 × 64 tiles, 8-tile chunks, a 20 × 12 rectangle view and 16 sub-steps.
+`WorldConfig::default()` is 64 × 64 tiles, 8-tile chunks, a 20 × 12 rectangle view and 16 sub-steps. For volumetric chunks and queries, start with `WorldConfig::new_3d(width, height, depth)`. [Building a 3D world](/Worldmesh/guides/3d-worlds/)
 
 ## Running a process
 

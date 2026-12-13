@@ -196,6 +196,7 @@ fn world() -> World {
     let mut world = World::new(WorldConfig {
         width: 64,
         height: 64,
+        depth: 0,
         chunk_size: 8,
         view: ViewShape::Rect { half_w: 20.0, half_h: 12.0 },
         input_substeps: 16,

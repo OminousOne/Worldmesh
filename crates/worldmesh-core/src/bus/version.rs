@@ -9,7 +9,7 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 use tracing::{info, warn};
 
 /// The wire version of the Worldmesh bus. Bump this for incompatible changes.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Turn a logical subject from [`crate::subjects`] into its published NATS subject.
 pub fn wire_subject(subject: &str) -> String {

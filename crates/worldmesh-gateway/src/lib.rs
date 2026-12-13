@@ -167,7 +167,7 @@ impl Default for GatewayOptions {
 struct Client {
     conn: ConnId,
     tx: mpsc::UnboundedSender<Bytes>,
-    at: (f32, f32),
+    at: (f32, f32, f32),
     /// Whether their own entity was in their last view.
     present: bool,
     /// Optimized snapshots (binary, only what changed), whether to include debug traffic, and
@@ -550,7 +550,7 @@ async fn run_gateway(
                     let me = entities.iter().find(|e| e.id == player);
                     client.present = me.is_some();
                     if let Some(me) = me {
-                        client.at = (me.x, me.y);
+                        client.at = (me.x, me.y, me.z);
                     }
                     // Debug traffic only for players looking at it.
                     let (senses, bus, streams) = if client.debug {
@@ -706,6 +706,7 @@ async fn publish_viewers(
             player,
             x: c.at.0,
             y: c.at.1,
+            z: c.at.2,
         })
         .collect();
     bus::publish(
@@ -752,7 +753,7 @@ async fn release_session(
                         local.kick.notify_one();
                         at
                     }
-                    None => (0.0, 0.0),
+                    None => (0.0, 0.0, 0.0),
                 };
                 publish_viewers(
                     &state.nats,
@@ -792,7 +793,11 @@ async fn release_session(
         &SessionRequest {
             account,
             owner,
-            change: SessionChange::Released { x: at.0, y: at.1 },
+            change: SessionChange::Released {
+                x: at.0,
+                y: at.1,
+                z: at.2,
+            },
         },
     )
     .await;
@@ -846,6 +851,7 @@ fn json_snapshot(
             id: e.id,
             x: e.x,
             y: e.y,
+            z: e.z,
             group: e.group,
             spatial: e.spatial,
             player: e.player,
@@ -967,6 +973,7 @@ fn join_request(
         gateway,
         x: spawn.x,
         y: spawn.y,
+        z: spawn.z,
         kind,
         parts,
     })
@@ -984,7 +991,8 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
                 generation,
                 x,
                 y,
-            }) => (id, start, generation, (x, y)),
+                z,
+            }) => (id, start, generation, (x, y, z)),
             _ => return,
         }
     } else {
@@ -992,7 +1000,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
             warn!("no player ids from the orchestrator for 5 s");
             return;
         };
-        (id, SessionStart::Fresh, 0, (0.0, 0.0))
+        (id, SessionStart::Fresh, 0, (0.0, 0.0, 0.0))
     };
     let arrival = sessions::arrival(start, generation);
     let player = Player::new(id, account);
@@ -1004,7 +1012,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
             );
             return;
         };
-        at = (join.x, join.y);
+        at = (join.x, join.y, join.z);
         Some(join)
     } else {
         None
@@ -1059,7 +1067,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
                 compact: false,
                 debug: false,
                 stats: false,
-                encoder: Encoder::new(state.config.pos_scale()),
+                encoder: Encoder::new(state.config.pos_scale(), state.config.depth != 0),
             },
         );
         if let Some(join) = &join {
@@ -1192,6 +1200,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
                     until_ms: until,
                     x: client.at.0,
                     y: client.at.1,
+                    z: client.at.2,
                 },
             },
         )
@@ -1390,6 +1399,7 @@ mod tests {
             id,
             x,
             y: 1.0,
+            z: 0.0,
             group: 1,
             spatial,
             player: true,

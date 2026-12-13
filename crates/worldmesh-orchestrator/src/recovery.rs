@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use worldmesh_core::protocol::{EntityId, JoinRequest};
-use worldmesh_store::Checkpoint;
+use worldmesh_store::{Checkpoint, EntityLocation};
 
 /// The gateway and first join tick that identify an active player's entity.
 #[derive(Clone, Copy)]
@@ -59,7 +59,7 @@ impl Recovery {
         requested: Vec<EntityId>,
         checkpoints: Vec<Checkpoint>,
         joins: &BTreeMap<EntityId, JoinRequest>,
-    ) -> Vec<(EntityId, f32, f32)> {
+    ) -> Vec<EntityLocation> {
         let checkpoints: BTreeMap<_, _> = checkpoints.into_iter().map(|c| (c.id, c)).collect();
         let mut found = Vec::new();
         for id in requested {
@@ -72,7 +72,7 @@ impl Recovery {
                 .get(&id)
                 .filter(|c| claimed && entity.matches(c))
             {
-                found.push((id, c.x, c.y));
+                found.push((id, c.x, c.y, c.z));
             }
         }
         found
@@ -90,6 +90,7 @@ mod tests {
             gateway,
             x: 0.0,
             y: 0.0,
+            z: 0.0,
             kind: 0,
             parts: vec![],
         }
@@ -117,6 +118,7 @@ mod tests {
             id,
             x: 1.0,
             y: 2.0,
+            z: 0.0,
             tick,
         };
         let found = recovery.found(
@@ -124,7 +126,7 @@ mod tests {
             vec![point(4, 22), point(5, 19), point(spawned, 8)],
             &joins,
         );
-        assert_eq!(found, [(4, 1.0, 2.0), (spawned, 1.0, 2.0)]);
+        assert_eq!(found, [(4, 1.0, 2.0, 0.0), (spawned, 1.0, 2.0, 0.0)]);
         assert!(
             !recovery.lost.contains_key(&5),
             "a fresh join can now go ahead"

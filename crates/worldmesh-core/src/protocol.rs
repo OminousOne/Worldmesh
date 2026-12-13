@@ -143,6 +143,8 @@ pub struct SnapshotEntity {
     pub id: EntityId,
     pub x: f32,
     pub y: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub z: f32,
     /// The group simulating it and the Spatial Layer Cell whose area it stands in.
     pub group: GroupId,
     pub spatial: GroupId,
@@ -168,6 +170,8 @@ pub struct SenseDebug {
     pub found: u32,
     /// The Spatial Layer Cells that answered (more than one when the circle crosses areas).
     pub spatial: Vec<GroupId>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub z: f32,
 }
 
 /// One envelope that crossed the bus, reported by the process that received it.
@@ -231,9 +235,11 @@ pub struct Assignment {
     pub chunk_size: u32,
     pub chunks_x: u32,
     pub chunks_y: u32,
-    /// Spatial Layer Cell owning each chunk, row-major (0 = nobody yet).
+    #[serde(default = "one_layer")]
+    pub chunks_z: u32,
+    /// Spatial Layer Cell owning each chunk, x fastest, then y, then z (0 = nobody yet).
     pub owners: Vec<GroupId>,
-    /// Spatial Layer Cells in use, in the order they own runs of the Hilbert curve.
+    /// Spatial Layer Cells in use, in the order they own chunks.
     pub spatial: Vec<GroupId>,
     /// Server Entity Groups in use.
     pub groups: Vec<GroupId>,
@@ -264,6 +270,14 @@ pub struct Assignment {
     /// Cells still forwarding messages from their previous assignment.
     #[serde(default)]
     pub draining_spatial: Vec<GroupId>,
+}
+
+fn one_layer() -> u32 {
+    1
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
 }
 
 /// Every server process -> gateways (-> players), once a second.
@@ -341,9 +355,9 @@ pub struct Heartbeat {
     /// "group", "host" (a process running groups) or "spatial".
     pub role: String,
     pub id: u32,
-    /// Groups: (entity, x, y) for every entity they simulate.
+    /// Groups: (entity, x, y, z) for every entity they simulate.
     #[serde(default)]
-    pub entities: Vec<(EntityId, f32, f32)>,
+    pub entities: Vec<(EntityId, f32, f32, f32)>,
     /// Group processes: the groups they run.
     #[serde(default)]
     pub groups: Vec<GroupId>,
@@ -406,8 +420,17 @@ pub struct SessionRequest {
 pub enum SessionChange {
     Claim,
     Attached,
-    Away { until_ms: u64, x: f32, y: f32 },
-    Released { x: f32, y: f32 },
+    Away {
+        until_ms: u64,
+        x: f32,
+        y: f32,
+        z: f32,
+    },
+    Released {
+        x: f32,
+        y: f32,
+        z: f32,
+    },
     Missing,
 }
 
@@ -433,6 +456,7 @@ pub enum SessionResult {
         generation: u32,
         x: f32,
         y: f32,
+        z: f32,
     },
     /// Stop sending from this connection. Only expiration permits a Leave.
     Release {
@@ -460,6 +484,8 @@ pub struct JoinRequest {
     pub gateway: u32,
     pub x: f32,
     pub y: f32,
+    #[serde(default)]
+    pub z: f32,
     pub kind: u16,
     /// Components on top of the kind's.
     #[serde(default)]
@@ -549,6 +575,8 @@ pub struct NewEntity {
     pub x: f32,
     pub y: f32,
     #[serde(default)]
+    pub z: f32,
+    #[serde(default)]
     pub player: bool,
     pub kind: u16,
     /// Components on top of the kind's.
@@ -632,9 +660,9 @@ pub struct Acks {
 pub enum Address {
     /// Whoever simulates this entity right now.
     Entity { id: EntityId },
-    /// Every entity in the circle: the Spatial Layer Cells covering it pass it on to every
+    /// Every entity in the circle or sphere: the Spatial Layer Cells covering it pass it on to every
     /// group with an entity there, and each group delivers it to its own.
-    Area { x: f32, y: f32, r: f32 },
+    Area { x: f32, y: f32, z: f32, r: f32 },
     /// One group (handoffs, forwards).
     Group { id: GroupId },
     /// Every entity in every group.
@@ -649,6 +677,8 @@ pub struct Facts {
     pub group: GroupId,
     pub x: f32,
     pub y: f32,
+    #[serde(default)]
+    pub z: f32,
     pub tick: u64,
 }
 
@@ -705,6 +735,8 @@ pub struct Reported {
     pub x: f32,
     pub y: f32,
     #[serde(default)]
+    pub z: f32,
+    #[serde(default)]
     pub player: bool,
     pub kind: u16,
     /// Its visible components.
@@ -717,6 +749,8 @@ pub struct Reported {
 pub struct EventAt {
     pub x: f32,
     pub y: f32,
+    #[serde(default)]
+    pub z: f32,
     pub msg: u16,
     #[serde(with = "serde_bytes")]
     pub body: Vec<u8>,
@@ -747,6 +781,8 @@ pub struct SenseQuery {
     pub id: EntityId,
     pub x: f32,
     pub y: f32,
+    #[serde(default)]
+    pub z: f32,
     pub r: f32,
     /// Only the nearest this many (0: everyone in the circle).
     #[serde(default)]
@@ -765,6 +801,8 @@ pub struct Seen {
     pub id: EntityId,
     pub x: f32,
     pub y: f32,
+    #[serde(default)]
+    pub z: f32,
     pub group: GroupId,
     #[serde(default)]
     pub player: bool,
@@ -805,6 +843,8 @@ pub struct Viewer {
     pub player: EntityId,
     pub x: f32,
     pub y: f32,
+    #[serde(default)]
+    pub z: f32,
 }
 
 /// One entity in a player's view.
@@ -813,6 +853,8 @@ pub struct ViewEntity {
     pub id: EntityId,
     pub x: f32,
     pub y: f32,
+    #[serde(default)]
+    pub z: f32,
     pub group: GroupId,
     pub spatial: GroupId,
     #[serde(default)]

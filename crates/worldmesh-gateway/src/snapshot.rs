@@ -19,7 +19,7 @@
 //! Layout, little endian (the client's `snapshot.ts` reads exactly this):
 //!
 //! ```text
-//! u8 kind (1; 2 = first after a reset: forget everything before applying) · u64 tick
+//! u8 kind (1 = planar delta, 2 = planar reset, 3 = 3D delta, 4 = 3D reset) · u64 tick
 //! u16 entered, then per entity: u32 id · u8 flags (bit 0: player) · u16 kind · fields (all)
 //! u16 updated, then per entity: u32 id · fields
 //! u16 left, then per entity: u32 id
@@ -27,7 +27,8 @@
 //! u32 debug length · debug (JSON: {"senses":[…],"bus":[…],"streams":[…]}, empty parts left out)
 //!
 //! fields: u8 mask, then in this order whatever the mask says:
-//!   POS     own entity: f32 x · f32 y; others: u16 x · u16 y (tiles × pos_scale)
+//!   POS     own entity: f32 per axis; others: u16 per axis (tiles × pos_scale)
+//!           axes are x, y in planar snapshots and x, y, z in 3D snapshots
 //!   GROUP   u16
 //!   SPATIAL u16
 //!   PARTS   u8 count, then per component (new or changed): u16 component · u32 length · MessagePack
@@ -45,6 +46,8 @@ use worldmesh_core::protocol::{
 pub const KIND_SNAPSHOT: u8 = 1;
 /// The first snapshot after a reset: the client forgets what it had.
 pub const KIND_FULL: u8 = 2;
+pub const KIND_SNAPSHOT_3D: u8 = 3;
+pub const KIND_FULL_3D: u8 = 4;
 pub const POS: u8 = 1;
 pub const GROUP: u8 = 2;
 pub const SPATIAL: u8 = 4;
@@ -80,15 +83,17 @@ struct Debug<'a> {
 /// One player's encoder: remembers what that player has been sent.
 pub struct Encoder {
     pos_scale: f32,
+    has_depth: bool,
     known: BTreeMap<EntityId, Sent>,
     /// Whether a snapshot went out since the last reset.
     started: bool,
 }
 
 impl Encoder {
-    pub fn new(pos_scale: f32) -> Self {
+    pub fn new(pos_scale: f32, has_depth: bool) -> Self {
         Self {
             pos_scale,
+            has_depth,
             known: BTreeMap::new(),
             started: false,
         }
@@ -121,7 +126,7 @@ impl Encoder {
                     put_u32(&mut entered, e.id);
                     entered.push(u8::from(e.player));
                     entered.extend_from_slice(&e.kind.to_le_bytes());
-                    put_fields(&mut entered, &now, &now.parts, &[]);
+                    put_fields(&mut entered, &now, &now.parts, self.has_depth);
                     self.known.insert(e.id, now);
                     n_entered += 1;
                 }
@@ -146,7 +151,7 @@ impl Encoder {
                     if mask != 0 {
                         put_u32(&mut updated, e.id);
                         updated.push(mask);
-                        put_masked(&mut updated, mask, &now, &new, &gone);
+                        put_masked(&mut updated, mask, &now, &new, &gone, self.has_depth);
                         n_updated += 1;
                     }
                     *before = now;
@@ -170,10 +175,11 @@ impl Encoder {
         });
 
         let mut out = Vec::with_capacity(24 + entered.len() + updated.len() + left.len());
-        out.push(if self.started {
-            KIND_SNAPSHOT
-        } else {
-            KIND_FULL
+        out.push(match (self.has_depth, self.started) {
+            (false, true) => KIND_SNAPSHOT,
+            (false, false) => KIND_FULL,
+            (true, true) => KIND_SNAPSHOT_3D,
+            (true, false) => KIND_FULL_3D,
         });
         self.started = true;
         out.extend_from_slice(&tick.to_le_bytes());
@@ -208,10 +214,11 @@ impl Encoder {
     }
 
     fn sent_state(&self, player: EntityId, e: &ViewEntity) -> Sent {
+        let point = [e.x, e.y, if self.has_depth { e.z } else { 0.0 }];
         let pos = if e.id == player {
-            Pos::Exact(e.x, e.y)
+            Pos::Exact(point)
         } else {
-            Pos::Steps(quantize(e.x, self.pos_scale), quantize(e.y, self.pos_scale))
+            Pos::Steps(point.map(|v| quantize(v, self.pos_scale)))
         };
         let mut parts = e.parts.clone();
         parts.sort_by_key(|(c, _)| *c);
@@ -228,8 +235,8 @@ impl Encoder {
 /// A position as sent: exact for the player's own entity, in steps for others.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Pos {
-    Exact(f32, f32),
-    Steps(u16, u16),
+    Exact([f32; 3]),
+    Steps([u16; 3]),
 }
 
 /// What changed between two sorted component lists: (new or changed, removed).
@@ -244,23 +251,33 @@ fn diff<'a>(before: &[Part], now: &'a [Part]) -> (Vec<&'a Part>, Vec<u16>) {
 }
 
 /// Every field, for an entity entering view.
-fn put_fields(out: &mut Vec<u8>, s: &Sent, parts: &[Part], gone: &[u16]) {
+fn put_fields(out: &mut Vec<u8>, s: &Sent, parts: &[Part], has_depth: bool) {
     let refs: Vec<&Part> = parts.iter().collect();
     out.push(ALL);
-    put_masked(out, ALL, s, &refs, gone);
+    put_masked(out, ALL, s, &refs, &[], has_depth);
 }
 
 /// The fields `mask` names, in the order the format gives.
-fn put_masked(out: &mut Vec<u8>, mask: u8, s: &Sent, parts: &[&Part], gone: &[u16]) {
+fn put_masked(
+    out: &mut Vec<u8>,
+    mask: u8,
+    s: &Sent,
+    parts: &[&Part],
+    gone: &[u16],
+    has_depth: bool,
+) {
     if mask & POS != 0 {
+        let axes = if has_depth { 3 } else { 2 };
         match s.pos {
-            Pos::Exact(x, y) => {
-                out.extend_from_slice(&x.to_le_bytes());
-                out.extend_from_slice(&y.to_le_bytes());
+            Pos::Exact(point) => {
+                for axis in &point[..axes] {
+                    out.extend_from_slice(&axis.to_le_bytes());
+                }
             }
-            Pos::Steps(x, y) => {
-                out.extend_from_slice(&x.to_le_bytes());
-                out.extend_from_slice(&y.to_le_bytes());
+            Pos::Steps(point) => {
+                for axis in &point[..axes] {
+                    out.extend_from_slice(&axis.to_le_bytes());
+                }
             }
         }
     }
@@ -432,6 +449,7 @@ mod tests {
             id,
             x,
             y,
+            z: 0.0,
             group: 7,
             spatial: 0x8001,
             player: id == 1,
@@ -442,7 +460,7 @@ mod tests {
 
     #[test]
     fn round_trips_and_sends_only_what_changed() {
-        let (mut enc, mut dec) = (Encoder::new(SCALE), Decoder::default());
+        let (mut enc, mut dec) = (Encoder::new(SCALE, false), Decoder::default());
         let mut world = vec![
             entity(1, 10.123_457, 20.5),
             entity(2, 30.0, 40.0),
@@ -478,7 +496,7 @@ mod tests {
 
     #[test]
     fn only_the_component_that_changed_is_sent() {
-        let (mut enc, mut dec) = (Encoder::new(SCALE), Decoder::default());
+        let (mut enc, mut dec) = (Encoder::new(SCALE, false), Decoder::default());
         let big = vec![0xc4; 200];
         let mut e = entity(2, 1.0, 1.0);
         e.parts.push(part(5, &big));
@@ -499,7 +517,7 @@ mod tests {
 
     #[test]
     fn events_and_debug_ride_along() {
-        let (mut enc, mut dec) = (Encoder::new(SCALE), Decoder::default());
+        let (mut enc, mut dec) = (Encoder::new(SCALE, false), Decoder::default());
         let ev = WireEvent {
             msg: 4,
             body: vec![0x81, 0xa1, b'e', 0xa3, b'h', b'i', b't'],
@@ -508,6 +526,7 @@ mod tests {
             id: 1,
             x: 1.0,
             y: 1.0,
+            z: 0.0,
             r: 6.0,
             found: 2,
             spatial: vec![0x8001],
@@ -530,7 +549,7 @@ mod tests {
 
     #[test]
     fn an_entity_leaves_only_after_missing_a_few_ticks() {
-        let (mut enc, mut dec) = (Encoder::new(SCALE), Decoder::default());
+        let (mut enc, mut dec) = (Encoder::new(SCALE, false), Decoder::default());
         let world = vec![entity(1, 1.0, 1.0), entity(2, 2.0, 2.0)];
         dec.decode(1, &enc.encode(1, 1, &world, &[], &[], &[], &[]));
         for t in 2..2 + u64::from(LEAVE_AFTER) - 1 {
@@ -547,7 +566,7 @@ mod tests {
 
     #[test]
     fn far_smaller_than_json_for_a_moving_crowd() {
-        let mut enc = Encoder::new(SCALE);
+        let mut enc = Encoder::new(SCALE, false);
         let mut world: Vec<ViewEntity> = (0..1600)
             .map(|i| entity(i + 2, (i % 64) as f32 + 0.5, (i / 64) as f32 + 0.5))
             .collect();
@@ -586,6 +605,7 @@ mod tests {
                 id,
                 x,
                 y,
+                z: 0.0,
                 group,
                 spatial: 0x8001,
                 player: id < 100,
@@ -601,11 +621,12 @@ mod tests {
             id: 101,
             x: 3.0,
             y: 4.0,
+            z: 0.0,
             r: 6.0,
             found: 2,
             spatial: vec![0x8001],
         };
-        let mut enc = Encoder::new(SCALE);
+        let mut enc = Encoder::new(SCALE, false);
         let first = vec![
             entity(me, 10.123_4, 20.5, 1, 100, false),
             entity(101, 12.25, 20.75, 2, 100, true),
@@ -647,6 +668,44 @@ mod tests {
                     "kind": kind, "view": view })
         };
         let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let mut enc_3d = Encoder::new(SCALE, true);
+        let mut volume = first[..2].to_vec();
+        volume[0].z = 7.123_456;
+        volume[1].z = 9.25;
+        let sense_3d = SenseDebug {
+            z: 9.25,
+            ..sense.clone()
+        };
+        let mut snapshots_3d = Vec::new();
+        for tick in 1100..=1102 {
+            if tick == 1101 {
+                volume[0].z += 1.0;
+                volume[1].z = 0.0;
+            } else if tick == 1102 {
+                enc_3d.reset();
+                volume.pop();
+            }
+            let packet = enc_3d.encode(
+                me,
+                tick,
+                &volume,
+                &[],
+                std::slice::from_ref(&sense_3d),
+                &[],
+                &[],
+            );
+            let entities: Vec<_> = volume
+                .iter()
+                .map(|e| {
+                    let mut result = shown(e);
+                    result["z"] = json!(if e.id == me { f64::from(e.z) } else { q(e.z) });
+                    result
+                })
+                .collect();
+            snapshots_3d.push(json!({
+                "hex": hex(&packet), "tick": tick, "entities": entities, "events": [], "senses": [sense_3d],
+            }));
+        }
         let fixture = json!({
             "me": me,
             "pos_scale": SCALE,
@@ -664,6 +723,7 @@ mod tests {
                     }
                 }))
                 .collect::<Vec<_>>(),
+            "snapshots_3d": snapshots_3d,
         });
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../packages/client/test/fixtures/snapshots.json");

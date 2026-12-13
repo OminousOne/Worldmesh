@@ -92,7 +92,7 @@ It's one table, one row per entity, readable with any SQL tool:
 | --- | --- |
 | `id` | The entity's id |
 | `kind` | Its kind's name |
-| `x`, `y` | Its position |
+| `x`, `y`, `z` | Its position. Rows saved before 3D support load at z = 0. |
 | `tick` | The tick it was written on |
 | `components` | Every component as JSON, by name. Null for a removed entity |
 | `saved_at` | When it was written |

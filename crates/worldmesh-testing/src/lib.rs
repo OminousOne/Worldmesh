@@ -46,6 +46,7 @@ pub struct Seen {
     pub id: EntityId,
     pub x: f32,
     pub y: f32,
+    pub z: f32,
     pub group: GroupId,
     pub spatial: GroupId,
     pub player: bool,
@@ -128,8 +129,9 @@ impl TestWorld {
             chunk_size: config.chunk_size,
             chunks_x: config.chunks_x(),
             chunks_y: config.chunks_y(),
+            chunks_z: config.chunks_z(),
             owners: partition(
-                &config.chunks_in_hilbert_order(),
+                &config.chunks_in_spatial_order(),
                 &vec![1.0; count],
                 &cell_ids,
             ),
@@ -367,6 +369,7 @@ impl TestWorld {
                 id: player,
                 x: spawn.x,
                 y: spawn.y,
+                z: spawn.z,
                 player: true,
                 kind,
                 parts,
@@ -388,6 +391,7 @@ impl TestWorld {
                 id,
                 x: spawn.x,
                 y: spawn.y,
+                z: spawn.z,
                 player: false,
                 kind,
                 parts,
@@ -620,6 +624,7 @@ impl TestWorld {
                     player: p,
                     x: e.x,
                     y: e.y,
+                    z: e.z,
                 })
             })
             .collect();
@@ -810,6 +815,7 @@ impl TestWorld {
                 id: e.id,
                 x: e.x,
                 y: e.y,
+                z: e.z,
                 group: e.group,
                 spatial: e.spatial,
                 player: e.player,
@@ -852,6 +858,130 @@ mod tests {
     use super::*;
     use worldmesh_sim::test_game::{self, Command, Health, Hurt, Input, Log};
     use worldmesh_sim::Lifecycle;
+
+    #[test]
+    fn depth_limits_queries_and_views_and_area_actions_follow_a_handoff_on_a_lossy_bus() {
+        use worldmesh_core::config::ViewShape;
+        use worldmesh_sim::{Bundle, Me, Stage, To};
+
+        #[derive(Clone, serde::Serialize, serde::Deserialize)]
+        struct Blast;
+        impl Message for Blast {
+            const NAME: &'static str = "blast";
+        }
+        #[derive(Clone, serde::Serialize, serde::Deserialize)]
+        struct Hit;
+        impl Message for Hit {
+            const NAME: &'static str = "hit";
+        }
+
+        let config = WorldConfig {
+            view: ViewShape::Box {
+                half_w: 4.0,
+                half_h: 4.0,
+                half_d: 2.0,
+            },
+            ..WorldConfig::new_3d(8, 8, 32)
+        };
+        let sensed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut world = World::new(config);
+        world
+            .visible::<Health>()
+            .kind("unit", Bundle::new().with(Health(100)))
+            .join(|_| Spawn::new_3d("unit", 4.0, 4.0, 7.0))
+            .system(Stage::Update, {
+                let sensed = sensed.clone();
+                move |me: &mut Me<'_>| {
+                    if me.player {
+                        me.query(2.0);
+                        *sensed.lock().unwrap() =
+                            me.nearby(2.0).iter().map(|e| (e.id, e.z)).collect();
+                    }
+                }
+            })
+            .command(|me, _: &Blast| {
+                me.send_reliable(
+                    To::Area3d {
+                        x: 4.0,
+                        y: 4.0,
+                        z: 8.0,
+                        r: 2.0,
+                    },
+                    Hit,
+                );
+            })
+            .action(|me, _: &Hit, incoming| {
+                assert_eq!(incoming.area_3d(), Some(([4.0, 4.0, 8.0], 2.0)));
+                assert_eq!(incoming.from.z, 7.0);
+                let hp = me.get_mut::<Health>().unwrap();
+                hp.0 -= 5;
+                let hp = hp.0;
+                me.emit(Hurt { id: me.id, hp });
+            })
+            .event::<Hurt>();
+        let mut w = TestWorld::new(world, 3, 4);
+        let player = w.join_in(1, 1);
+        let near = w.spawn_in(2, Spawn::new_3d("unit", 4.0, 4.0, 8.5));
+        let far = w.spawn_in(2, Spawn::new_3d("unit", 4.0, 4.0, 15.0));
+        let far_local = w.spawn_in(1, Spawn::new_3d("unit", 4.0, 4.0, 16.0));
+        w.run(4);
+        let view = w.view(player);
+        assert_eq!(*sensed.lock().unwrap(), [(near, 8.5)]);
+        assert_eq!(
+            view.iter().map(|e| (e.id, e.z)).collect::<Vec<_>>(),
+            [(player, 7.0), (near, 8.5)]
+        );
+        assert_ne!(view[0].spatial, view[1].spatial);
+
+        w.lose(30);
+        w.command(player, Blast);
+        w.step();
+        w.hand_off(near, 3);
+        assert!(w.run_until(150, |w| w.unconfirmed() == 0 && w.group_of(near) == Some(3)));
+        assert!(w.dropped() > 0);
+        assert_eq!(w.entity(near).unwrap().position(), [4.0, 4.0, 8.5]);
+        assert_eq!(hp(&w, near), 95);
+        assert_eq!(hp(&w, far), 100);
+        assert_eq!(hp(&w, far_local), 100);
+    }
+
+    #[test]
+    fn changing_only_depth_is_saved_and_restored() {
+        use worldmesh_sim::Bundle;
+
+        #[derive(Clone, serde::Serialize, serde::Deserialize)]
+        struct Rise;
+        impl Message for Rise {
+            const NAME: &'static str = "rise";
+        }
+        #[derive(Clone, serde::Serialize, serde::Deserialize)]
+        struct RaiseOthers;
+        impl Message for RaiseOthers {
+            const NAME: &'static str = "raise_others";
+        }
+
+        let mut world = World::new(WorldConfig::new_3d(8, 8, 32));
+        world
+            .kind("unit", Bundle::new())
+            .saved("unit")
+            .join(|_| Spawn::new_3d("unit", 4.0, 4.0, 5.0))
+            .action(|me, _: &Rise, _| me.z = 18.25)
+            .command(|me, _: &RaiseOthers| {
+                me.send_reliable(worldmesh_sim::To::Everyone, Rise);
+            });
+        let mut w = TestWorld::new(world, 2, 4);
+        let store = Arc::new(MemoryStore::default());
+        w.save_to(store.clone()).save_every(1);
+        let player = w.join_in(1, 1);
+        let unit = w.spawn_in(2, Spawn::new_3d("unit", 4.0, 4.0, 6.0));
+        w.run(3);
+        assert_eq!(w.entity(unit).unwrap().z, 6.0);
+        w.command(player, RaiseOthers);
+        w.run(4);
+        assert_eq!(w.entity(unit).unwrap().z, 18.25);
+        w.restart().run(2);
+        assert_eq!(w.entity(unit).unwrap().position(), [4.0, 4.0, 18.25]);
+    }
 
     #[test]
     fn named_session_hooks_follow_the_owner_when_presence_and_handoff_are_retried() {

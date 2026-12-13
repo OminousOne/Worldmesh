@@ -14,12 +14,18 @@ export type EntityId = number;
 /** A Server Entity Group's or Spatial Layer Cell's id (cells have bit 0x8000 set). */
 export type ProcessId = number;
 
-export type ViewShape = { shape: 'rect' | 'iso'; half_w: number; half_h: number };
+export type Position = { x: number; y: number; z?: number };
+
+export type ViewShape =
+  | { shape: 'rect' | 'iso'; half_w: number; half_h: number }
+  | { shape: 'box'; half_w: number; half_h: number; half_d: number };
 
 /** The world's size, chunks and view (the server's `WorldConfig`). */
 export type WorldConfig = {
   width: number;
   height: number;
+  /** World size along z. Absent or zero in a planar world. */
+  depth?: number;
   chunk_size: number;
   view: ViewShape;
   input_substeps: number;
@@ -31,7 +37,8 @@ export type Assignment = {
   chunk_size: number;
   chunks_x: number;
   chunks_y: number;
-  /** Row-major, one per chunk: the Spatial Layer Cell owning it. */
+  chunks_z?: number;
+  /** One Spatial Layer Cell per chunk, with x changing fastest, then y, then z. */
   owners: ProcessId[];
   spatial: ProcessId[];
   groups: ProcessId[];
@@ -86,7 +93,7 @@ export type ProcessStats = {
 };
 
 /** A spatial query, for the debug overlay. */
-export type SenseDebug = { id: EntityId; x: number; y: number; r: number; found: number; spatial: ProcessId[] };
+export type SenseDebug = Position & { id: EntityId; r: number; found: number; spatial: ProcessId[] };
 
 /** One envelope that crossed the bus (debug). */
 export type BusMsg = {
@@ -109,10 +116,8 @@ export type Schema = { components: string[]; messages: string[]; kinds: string[]
 export type GameEvent<E = Named> = { [K in keyof E & string]: { name: K; data: E[K] } }[keyof E & string];
 
 /** One entity in a snapshot. */
-export type SnapshotEntity<V = Named> = {
+export type SnapshotEntity<V = Named> = Position & {
   id: EntityId;
-  x: number;
-  y: number;
   /** The group simulating it and the Spatial Layer Cell whose area it stands in. */
   group: ProcessId;
   spatial: ProcessId;

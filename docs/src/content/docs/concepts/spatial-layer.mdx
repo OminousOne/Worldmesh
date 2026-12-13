@@ -44,6 +44,8 @@ An action sent to a circle, like an explosion (`me.send_reliable(To::Area { x, y
 
 A spatial query asks which entities are within a radius of an entity, in any group: `me.query(6.0)`. The cells covering the circle answer before the group's next tick, and the results are there on the next tick with `me.sensed()`. Bots and monsters use them to find targets. See [Spatial queries](/Worldmesh/concepts/spatial-queries/).
 
+In a [3D world](/Worldmesh/guides/3d-worlds/), cells route queries and area actions through spheres, test visibility along z, and own chunks shaped like cubes.
+
 ## Scaling it
 
-Each cell owns an equal run of chunks (squares `chunk_size` tiles wide) along a Hilbert curve, so its area is compact. Add cells to split the map further, and the load with it: views, events, area actions and queries are all split by area. Nothing is handed off when cells are added or removed. See [Scaling and handoffs](/Worldmesh/concepts/scaling/).
+Each cell owns a run of chunks `chunk_size` tiles wide. Placement follows a Hilbert curve in 2D and Morton order in 3D, so each cell gets a compact region. Add cells to split the map further, and the load with it: views, events, area actions and queries are all split by area. Nothing is handed off when cells are added or removed. See [Scaling and handoffs](/Worldmesh/concepts/scaling/).

@@ -7,7 +7,7 @@ import SnapshotLayout from '../../../components/diagrams/SnapshotLayout.astro';
 
 `@worldmesh/client` speaks this for you. It's here for writing clients in other languages, and for reading the network tab.
 
-Players connect to the gateway's `/ws`. The browser sends JSON text messages. The gateway sends binary messages: either JSON (starting with `{`) or a compact snapshot (starting with byte 1 or 2).
+Players connect to the gateway's `/ws`. The browser sends JSON text messages. The gateway sends binary messages: either JSON (starting with `{`) or a compact snapshot (starting with byte 1 or 2 for 2D, 3 or 4 for 3D).
 
 ## Browser to gateway
 
@@ -73,16 +73,20 @@ Each message has a `t` field.
 
 Your types appear as serde writes them to JSON.
 
+A 3D welcome includes `world.depth`. JSON entity positions carry `z` when nonzero, and ownership lists `chunks_z`. The owner of chunk `(cx, cy, cz)` is at index `(cz * chunks_y + cy) * chunks_x + cx`.
+
 ## Compact snapshots
 
 Binary, little endian, and only what changed since the last snapshot sent to you. The decoder keeps every entity in view and applies each snapshot to them.
+
+The diagram shows the 2D layout. Kinds 3 and 4 add z immediately after y in each position field, using the same encoding as x and y.
 
 <SnapshotLayout />
 
 In full:
 
 ```text
-u8  kind      1 = snapshot, 2 = first after a reset (forget everything first)
+u8  kind      1 = 2D delta, 2 = 2D reset, 3 = 3D delta, 4 = 3D reset
 u64 tick
 u16 entered   then per entity: u32 id, u8 flags (bit 0: player), u16 kind,
               fields (all of them)
@@ -111,7 +115,9 @@ The format is checked from both ends: a Rust test writes snapshots to `packages/
 
 Worldmesh currently uses bus protocol **1**. Every server role announces its version on a fixed `worldmesh.protocol.<role>` subject and checks for incompatible peers before starting. A starting role exits with the peer and local versions if it finds a mismatch. A running role reports incompatible peers and answers their probes so the new process can exit with the same error.
 
-Simulation, control, and metrics messages use a versioned prefix such as `worldmesh.v1.`. Worldmesh subscribes only to its own prefix, so other versions' messages never reach its payload decoder. At startup it also checks for pre-versioning processes on `control.stats`. Programs using NATS directly can get the wire name of a logical Worldmesh subject with `worldmesh::bus::wire_subject`.
+Simulation, control, and metrics messages use a versioned prefix such as `worldmesh.v2.`. Worldmesh subscribes only to its own prefix, so other versions' messages never reach its payload decoder. At startup it also checks for pre-versioning processes on `control.stats`. Programs using NATS directly can get the wire name of a logical Worldmesh subject with `worldmesh::bus::wire_subject`.
+
+Protocol v2 carries z between roles. For a v1 upgrade, stop the old roles, update any NATS permissions to the `worldmesh.v2.` prefix, and start all roles on v2.
 
 ### Compatibility rules
 

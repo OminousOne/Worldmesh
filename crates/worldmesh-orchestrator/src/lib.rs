@@ -42,7 +42,7 @@ use worldmesh_core::subjects::{
     GROUP_COMMANDS, HEARTBEATS, HOST_COMMANDS, JOINS, PLAYER_IDS, PLAYER_LEAVES, SPATIAL_HEARTBEATS, SPAWNS,
 };
 use worldmesh_core::{bus, stats, time};
-use worldmesh_store::{ControlLease, Store};
+use worldmesh_store::{ControlLease, EntityLocation, Store};
 
 mod control;
 mod recovery;
@@ -74,8 +74,8 @@ const LOAD_BATCH: usize = 500;
 /// Removal markers are kept this long (longer than any write could be late).
 const KEEP_REMOVED: Duration = Duration::from_secs(3600);
 
-/// The list of saved entities, once read: (id, x, y).
-type Index = Result<Vec<(EntityId, f32, f32)>>;
+/// The list of saved entities, once read.
+type Index = Result<Vec<EntityLocation>>;
 
 /// Bringing saved entities back when the world starts.
 #[derive(Debug)]
@@ -86,7 +86,7 @@ enum Loading {
     /// Reading the list.
     Reading,
     /// The list, waiting to have heard from the groups.
-    Waiting(Vec<(EntityId, f32, f32)>),
+    Waiting(Vec<EntityLocation>),
     Done,
 }
 
@@ -158,16 +158,27 @@ pub fn plan(
     groups: &[GroupId],
     current: &BTreeMap<EntityId, GroupId>,
 ) -> BTreeMap<EntityId, GroupId> {
+    let locations: Vec<_> = entities.iter().map(|&(id, x, y)| (id, x, y, 0.0)).collect();
+    plan_3d(config, &locations, groups, current)
+}
+
+/// Split entities between groups using positions on every axis of the world.
+pub fn plan_3d(
+    config: &WorldConfig,
+    entities: &[EntityLocation],
+    groups: &[GroupId],
+    current: &BTreeMap<EntityId, GroupId>,
+) -> BTreeMap<EntityId, GroupId> {
     if groups.is_empty() {
         return BTreeMap::new();
     }
-    let mut sorted: Vec<(u64, EntityId)> = entities
+    let mut sorted: Vec<(u128, EntityId)> = entities
         .iter()
-        .map(|&(id, x, y)| (config.tile_hilbert_index(x, y), id))
+        .map(|&(id, x, y, z)| (config.tile_spatial_index([x, y, z]), id))
         .collect();
     sorted.sort_unstable();
     let (k, n) = (groups.len(), sorted.len());
-    let runs: Vec<&[(u64, EntityId)]> = (0..k)
+    let runs: Vec<&[(u128, EntityId)]> = (0..k)
         .map(|r| &sorted[r * n / k..(r + 1) * n / k])
         .collect();
     // overlap[r][g]: how many of run r group g already has.
@@ -247,7 +258,7 @@ fn stable_pick(current: &[u32], live: &[u32], n: u32) -> Vec<u32> {
 
 struct LiveGroup {
     seen: Instant,
-    entities: Vec<(EntityId, f32, f32)>,
+    entities: Vec<EntityLocation>,
     departures: BTreeSet<EntityId>,
 }
 
@@ -291,9 +302,9 @@ struct Orchestrator {
     confirmed_spawns: BTreeMap<GroupId, u64>,
     unconfirmed_placements: BTreeMap<EntityId, (GroupId, NewEntity)>,
     last_place_retry: Instant,
-    /// Where each entity is, as far as we know: entity -> (group, x, y). From heartbeats, plus
+    /// Where each entity is, as far as we know: entity -> (group, x, y, z). From heartbeats, plus
     /// what we placed or moved since.
-    members: BTreeMap<u32, (u32, f32, f32)>,
+    members: BTreeMap<u32, (u32, f32, f32, f32)>,
     /// Releases sent recently, including both owners while a handoff can still be in flight.
     moves_sent: BTreeMap<EntityId, Move>,
     /// Spawns sent just ahead of a heartbeat may not appear in the first report.
@@ -464,8 +475,16 @@ impl Orchestrator {
                 }
                 self.loading = Loading::Reading;
                 let tx = index.clone();
+                let depth = self.config.depth;
                 tokio::spawn(async move {
-                    let _ = tx.send(store.index().await);
+                    let list = if depth == 0 {
+                        store.index().await.map(|rows| {
+                            rows.into_iter().map(|(id, x, y)| (id, x, y, 0.0)).collect()
+                        })
+                    } else {
+                        store.index_3d().await
+                    };
+                    let _ = tx.send(list);
                 });
             }
             Loading::Waiting(_) => {
@@ -509,7 +528,7 @@ impl Orchestrator {
     }
 
     /// Place saved entities that are not in the world or already being loaded.
-    async fn place_saved(&mut self, list: Vec<(EntityId, f32, f32)>) -> Result<()> {
+    async fn place_saved(&mut self, list: Vec<EntityLocation>) -> Result<()> {
         let groups = self.groups_accepting_entities();
         let missing: Vec<_> = list
             .into_iter()
@@ -521,15 +540,15 @@ impl Orchestrator {
             return Ok(());
         }
         // Placed like everyone else: the plan keeps neighbours together.
-        let mut all: Vec<(EntityId, f32, f32)> = self
+        let mut all: Vec<EntityLocation> = self
             .members
             .iter()
-            .map(|(&id, &(_, x, y))| (id, x, y))
+            .map(|(&id, &(_, x, y, z))| (id, x, y, z))
             .collect();
         all.extend(missing.iter().copied());
         let current: BTreeMap<EntityId, GroupId> =
             self.members.iter().map(|(&id, &(g, ..))| (id, g)).collect();
-        let planned = plan(&self.config, &all, &groups, &current);
+        let planned = plan_3d(&self.config, &all, &groups, &current);
         let now = Instant::now();
         let mut by_group: BTreeMap<GroupId, Vec<EntityId>> = BTreeMap::new();
         for (id, ..) in missing {
@@ -832,12 +851,12 @@ impl Orchestrator {
         }
         self.starting.remove(&hb.id);
         self.members.retain(|_, (g, ..)| *g != hb.id);
-        for &(id, x, y) in &hb.entities {
+        for &(id, x, y, z) in &hb.entities {
             self.placements.remove(&id);
             if self.unconfirmed_placements.remove(&id).is_some() {
                 self.checkpoint_dirty = true;
             }
-            self.members.insert(id, (hb.id, x, y));
+            self.members.insert(id, (hb.id, x, y, z));
         }
         self.groups.insert(
             hb.id,
@@ -869,20 +888,20 @@ impl Orchestrator {
         if groups.is_empty() || new.is_empty() {
             return Ok(());
         }
-        let mut all: Vec<(u32, f32, f32)> = self
+        let mut all: Vec<EntityLocation> = self
             .members
             .iter()
-            .map(|(&id, &(_, x, y))| (id, x, y))
+            .map(|(&id, &(_, x, y, z))| (id, x, y, z))
             .collect();
-        all.extend(new.iter().map(|n| (n.id, n.x, n.y)));
+        all.extend(new.iter().map(|n| (n.id, n.x, n.y, n.z)));
         let current: BTreeMap<u32, u32> =
             self.members.iter().map(|(&id, &(g, ..))| (id, g)).collect();
-        let planned = plan(&self.config, &all, &groups, &current);
+        let planned = plan_3d(&self.config, &all, &groups, &current);
         let mut by_group: BTreeMap<u32, Vec<NewEntity>> = BTreeMap::new();
         let now = Instant::now();
         for n in new {
             let g = planned[&n.id];
-            self.members.insert(n.id, (g, n.x, n.y));
+            self.members.insert(n.id, (g, n.x, n.y, n.z));
             self.placements.insert(n.id, (g, now));
             self.unconfirmed_placements.insert(n.id, (g, n.clone()));
             by_group.entry(g).or_default().push(n);
@@ -950,6 +969,7 @@ impl Orchestrator {
                     id,
                     x: join.x,
                     y: join.y,
+                    z: join.z,
                     player: true,
                     kind: join.kind,
                     parts: join.parts,
@@ -1066,14 +1086,14 @@ impl Orchestrator {
             return;
         }
         let now = Instant::now();
-        let all: Vec<(u32, f32, f32)> = self
+        let all: Vec<EntityLocation> = self
             .members
             .iter()
-            .map(|(&id, &(_, x, y))| (id, x, y))
+            .map(|(&id, &(_, x, y, z))| (id, x, y, z))
             .collect();
         let current: BTreeMap<u32, u32> =
             self.members.iter().map(|(&id, &(g, ..))| (id, g)).collect();
-        let planned = plan(&self.config, &all, &groups, &current);
+        let planned = plan_3d(&self.config, &all, &groups, &current);
         let mut by_group: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
         for (&id, &to) in &planned {
             let from = current[&id];
@@ -1247,6 +1267,7 @@ impl Orchestrator {
             chunk_size: self.config.chunk_size,
             chunks_x: self.config.chunks_x(),
             chunks_y: self.config.chunks_y(),
+            chunks_z: self.config.chunks_z(),
             owners,
             spatial,
             groups,
@@ -1370,7 +1391,7 @@ async fn run_leader(
     let mut o = Orchestrator {
         nats: nats.clone(),
         config,
-        order: config.chunks_in_hilbert_order(),
+        order: config.chunks_in_spatial_order(),
         desired_groups: groups.max(1),
         desired_spatial: spatial.max(1),
         groups: BTreeMap::new(),
@@ -1697,6 +1718,21 @@ mod tests {
         current: &BTreeMap<u32, u32>,
     ) -> BTreeMap<u32, u32> {
         super::plan(&config(), entities, groups, current)
+    }
+
+    #[test]
+    fn group_placement_keeps_entities_at_similar_depths_together() {
+        let config = WorldConfig::new_3d(8, 8, 32);
+        let locations = [
+            (1, 4.0, 4.0, 3.0),
+            (2, 4.0, 4.0, 25.0),
+            (3, 4.0, 4.0, 4.0),
+            (4, 4.0, 4.0, 24.0),
+        ];
+        let assigned = plan_3d(&config, &locations, &[1, 2], &BTreeMap::new());
+        assert_eq!(assigned[&1], assigned[&3]);
+        assert_eq!(assigned[&2], assigned[&4]);
+        assert_ne!(assigned[&1], assigned[&2]);
     }
 
     fn scatter(n: u32) -> Vec<(u32, f32, f32)> {

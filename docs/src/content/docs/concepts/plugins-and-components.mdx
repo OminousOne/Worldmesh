@@ -11,7 +11,7 @@ Worldmesh ships no game rules: no health, no movement speed, no inventory, no AI
 
 | Worldmesh | Your game |
 | --- | --- |
-| Each entity's id, position (`x`, `y`), kind, and whether a player controls it | Everything else an entity is: components you define |
+| Each entity's id, position (`x`, `y`, `z` in 3D), kind, and whether a player controls it | Everything else an entity is: components you define |
 | Which server simulates each entity, and moving it between servers as it moves | What happens on a tick: your systems |
 | Getting a player's inputs and commands to their entity, wherever it is | What an input or command does: your handlers |
 | Delivering actions between entities on the next tick, never twice | What an action does to its target: your handlers |

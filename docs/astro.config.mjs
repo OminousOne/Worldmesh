@@ -75,6 +75,7 @@ export default defineConfig({
         {
           label: 'Guides',
           items: [
+            { label: 'Building a 3D world', slug: 'guides/3d-worlds' },
             { label: 'Testing game rules', slug: 'guides/testing' },
             { label: 'The browser client', slug: 'guides/client' },
             { label: 'The debug panel', slug: 'guides/debug-panel' },

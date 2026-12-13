@@ -42,7 +42,8 @@ Both reach the same handlers, so the receiver doesn't care which was used. `to` 
 | `To` | Who gets it |
 | --- | --- |
 | `To::Entity(id)` | That entity, wherever it is |
-| `To::Area { x, y, r }` | Every entity within `r` tiles of (x, y), except the sender |
+| `To::Area { x, y, r }` | Every entity within `r` tiles of (x, y) at the sender's z, except the sender |
+| `To::Area3d { x, y, z, r }` | Every entity within `r` tiles of (x, y, z), except the sender |
 | `To::Everyone` | Every entity in the world, except the sender. Use it sparingly. |
 
 The target runs every handler registered for that action, in its own group, in the order they were registered.
@@ -63,7 +64,7 @@ NATS delivers each message at most once, and drops messages when a process can't
 - **Sent again** if no confirmation comes back within 400 ms, then waiting twice as long each time, up to 1 s between copies.
 - **Given up** after 5 s, when the target no longer exists or its process can't be reached. It's counted in the stats, and the debug panel shows it. (On a very lossy bus it may still have landed, with every confirmation dropped.)
 - **Late copies land late.** Actions from one sender can then land out of order. Each still says when it was sent (`from.tick`), so judge it by that, as below.
-- **Area and everyone actions** are confirmed hop by hop: the sender's group waits for each Spatial Layer Cell, and each cell waits for every group it passed the action to. So it reaches everyone in the circle, as the cells see it.
+- **Area and everyone actions** are confirmed hop by hop: the sender's group waits for each Spatial Layer Cell, and each cell waits for every group it passed the action to. So it reaches everyone within range, as the cells see it.
 
 Some things are always sure:
 
@@ -161,7 +162,8 @@ Events show players what happened. They change nothing.
 | Call | Who sees it |
 | --- | --- |
 | `me.emit(event)` | Players who can see this entity, and its own player |
-| `me.emit_at(x, y, event)` | Players who can see (x, y) |
+| `me.emit_at(x, y, event)` | Players who can see (x, y) at the entity's z |
+| `me.emit_at_3d(x, y, z, event)` | Players who can see (x, y, z) |
 | `me.emit_involving(event, &[ids])` | The same as `emit`, plus these players wherever they are. An archer sees "hit" even when the target is off their screen. |
 
 Browsers get each event as `{ name, data }`, and `client.on('tagged', fn)` listens for one.

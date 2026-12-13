@@ -18,6 +18,7 @@ fn west_east() -> Assignment {
         chunk_size: 8,
         chunks_x: 8,
         chunks_y: 8,
+        chunks_z: 1,
         owners,
         spatial: vec![WEST, EAST],
         groups: vec![1, 2],
@@ -47,6 +48,7 @@ fn spawn_at(w: &mut GroupWorld, id: u32, x: f32, y: f32, player: bool) {
         id,
         x,
         y,
+        z: 0.0,
         player,
         kind: 0,
         parts: Vec::new(),
@@ -419,6 +421,7 @@ fn a_saved_player_attaching_before_the_load_finishes_still_joins_once() {
             kind: "unit".into(),
             x: 10.0,
             y: 10.0,
+            z: 0.0,
             tick: 1002,
             components: BTreeMap::new(),
             character: Some(worldmesh_store::Character {
@@ -443,6 +446,7 @@ fn commands_for_another_group_are_ignored() {
         id: 3,
         x: 30.5,
         y: 30.5,
+        z: 0.0,
         player: false,
         kind: 0,
         parts: Vec::new(),
@@ -529,6 +533,7 @@ fn an_action_for_an_entity_that_just_left_is_forwarded_and_applied_once() {
         group: 3,
         x: 0.0,
         y: 0.0,
+        z: 0.0,
         tick: 1000,
     };
     a.receive(env.clone());
@@ -591,6 +596,7 @@ fn an_area_action_lands_once_on_our_entities_in_the_circle_but_not_the_sender() 
         Address::Area {
             x: 20.0,
             y: 20.0,
+            z: 0.0,
             r: 2.0,
         },
         1,
@@ -742,6 +748,7 @@ fn questions_go_with_the_reports_and_answers_show_up_in_nearby() {
             id,
             x,
             y: 10.0,
+            z: 0.0,
             player: false,
             kind: 1,
             parts: Vec::new(),
@@ -761,6 +768,7 @@ fn questions_go_with_the_reports_and_answers_show_up_in_nearby() {
         id: 9,
         x: 11.0,
         y: 11.0,
+        z: 0.0,
         group: 2,
         player: true,
         kind: 0,
@@ -1247,6 +1255,7 @@ fn a_restored_player_entity_is_a_players_again() {
         kind: "unit".into(),
         x: 3.5,
         y: 4.5,
+        z: 0.0,
         tick: 1000,
         components: Default::default(),
     };
@@ -1329,6 +1338,7 @@ fn a_saved_entity_gets_components_its_kind_gained_and_loses_ones_the_game_droppe
         kind: "unit".into(),
         x: 1.5,
         y: 2.5,
+        z: 0.0,
         tick: 9,
         components: Default::default(),
     };
@@ -1416,6 +1426,7 @@ fn a_restored_checkpoint_ignores_old_actions_and_late_handoffs_from_a_dead_group
         kind: "unit".into(),
         x: 3.5,
         y: 4.5,
+        z: 0.0,
         tick: 1_004,
         components: BTreeMap::from([("health".into(), serde_json::json!(70))]),
     };
@@ -1465,6 +1476,7 @@ fn a_reliable_area_action_follows_a_moved_entity_once_after_lost_messages() {
         Address::Area {
             x: 10.0,
             y: 10.0,
+            z: 0.0,
             r: 1.0,
         },
         9,

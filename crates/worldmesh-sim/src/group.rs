@@ -96,8 +96,7 @@ struct Moved {
     owner: GroupId,
     previous_group: GroupId,
     until: u64,
-    x: f32,
-    y: f32,
+    position: [f32; 3],
 }
 
 /// Area actions forwarded by a Spatial Layer Cell are still ordinary area deliveries.
@@ -416,21 +415,21 @@ impl GroupWorld {
             .retain_confirmers(|id| !self.retired_groups.contains(&id));
     }
 
-    /// The Spatial Layer Cell whose area (x, y) is in.
-    fn spatial_at(&self, x: f32, y: f32) -> Option<GroupId> {
+    /// The Spatial Layer Cell whose area contains the point.
+    fn spatial_at(&self, point: [f32; 3]) -> Option<GroupId> {
         self.owners
             .as_ref()
-            .and_then(|o| o.get(self.config.chunk_at(x, y)).copied())
+            .and_then(|o| o.get(self.config.chunk_at_3d(point)).copied())
             .filter(|&s| s != 0)
     }
 
     /// Every Spatial Layer Cell whose area the circle touches.
-    fn spatial_in_circle(&self, x: f32, y: f32, r: f32) -> BTreeSet<GroupId> {
+    fn spatial_in_radius(&self, center: [f32; 3], r: f32) -> BTreeSet<GroupId> {
         let Some(owners) = &self.owners else {
             return BTreeSet::new();
         };
         self.config
-            .chunks_in_circle(x, y, r)
+            .chunks_in_sphere(center, r)
             .into_iter()
             .filter_map(|i| owners.get(i).copied())
             .filter(|&s| s != 0)
@@ -475,9 +474,9 @@ impl GroupWorld {
                     {
                         continue;
                     }
-                    let Some(mut entity) = self
-                        .rules
-                        .new_entity(n.id, n.x, n.y, n.player, n.kind, &n.parts)
+                    let Some(mut entity) =
+                        self.rules
+                            .new_entity_3d(n.id, [n.x, n.y, n.z], n.player, n.kind, &n.parts)
                     else {
                         tracing::warn!(
                             id = n.id,
@@ -491,7 +490,7 @@ impl GroupWorld {
                             account: c.account,
                             started_ms: c.started_ms,
                         });
-                        info!(id = n.id, x = n.x, y = n.y, "player joined");
+                        info!(id = n.id, x = n.x, y = n.y, z = n.z, "player joined");
                     }
                     self.entities.insert(
                         n.id,
@@ -995,8 +994,7 @@ impl GroupWorld {
                 continue;
             };
             record.meta.last_tick = tick;
-            let (x, y) = (record.entity.x, record.entity.y);
-            record.meta.trail.push((tick, x, y));
+            record.meta.trail.push((tick, record.entity.position()));
             if record.meta.trail.len() > TRAIL_TICKS {
                 record.meta.trail.remove(0);
             }
@@ -1025,8 +1023,8 @@ impl GroupWorld {
             }
             // Even our own entities in the circle hear about it through the spatial layer:
             // only it knows who stands there.
-            Address::Area { x, y, r } => {
-                let cells = self.spatial_in_circle(x, y, r);
+            Address::Area { x, y, z, r } => {
+                let cells = self.spatial_in_radius([x, y, z], r);
                 if sure {
                     let targets = cells.iter().map(|&c| Target::inbox(c)).collect();
                     self.sent.track(&env, targets, now);
@@ -1080,7 +1078,9 @@ impl GroupWorld {
         let forwarded_from = forwarded_by_group(env);
         self.moved.iter().filter_map(move |(&id, moved)| {
             let inside = match to {
-                Address::Area { x, y, r } => id != sender && distance(x, y, moved.x, moved.y) <= r,
+                Address::Area { x, y, z, r } => {
+                    id != sender && self.config.distance([x, y, z], moved.position) <= r
+                }
                 Address::Everyone => true,
                 _ => false,
             };
@@ -1157,7 +1157,7 @@ impl GroupWorld {
                         self.deliver_to(id, &env, tick);
                     }
                 }
-                (&Address::Area { x, y, r }, Kind::Action { .. }) => {
+                (&Address::Area { x, y, z, r }, Kind::Action { .. }) => {
                     self.confirm(&env);
                     if stale {
                         continue;
@@ -1169,7 +1169,7 @@ impl GroupWorld {
                             rec.entity.id != env.from.id
                                 && forwarded_by_group(&env)
                                     .is_none_or(|from| rec.meta.previous_group == from)
-                                && distance(x, y, rec.entity.x, rec.entity.y) <= r
+                                && self.config.distance([x, y, z], rec.entity.position()) <= r
                         })
                         .map(|rec| rec.entity.id)
                         .collect();
@@ -1266,8 +1266,12 @@ impl GroupWorld {
                 let from = Incoming {
                     from: env.from,
                     area: match env.to {
-                        Address::Area { x, y, r } => Some((x, y, r)),
+                        Address::Area { x, y, r, .. } => Some((x, y, r)),
                         _ => None,
+                    },
+                    area_z: match env.to {
+                        Address::Area { z, .. } => z,
+                        _ => 0.0,
                     },
                     everyone: matches!(env.to, Address::Everyone),
                     forwarded: env.hops > 0,
@@ -1370,7 +1374,10 @@ impl GroupWorld {
             .collect();
         for record in self.entities.values() {
             let e = &record.entity;
-            let Some(report) = self.spatial_at(e.x, e.y).and_then(|s| reports.get_mut(&s)) else {
+            let Some(report) = self
+                .spatial_at(e.position())
+                .and_then(|s| reports.get_mut(&s))
+            else {
                 continue;
             };
             let Some(parts) = self.rules.encode(e.components.iter(), true) else {
@@ -1380,13 +1387,14 @@ impl GroupWorld {
                 id: e.id,
                 x: e.x,
                 y: e.y,
+                z: e.z,
                 player: e.player,
                 kind: e.kind,
                 parts,
             });
         }
         for q in std::mem::take(&mut self.queries) {
-            for s in self.spatial_in_circle(q.x, q.y, q.r) {
+            for s in self.spatial_in_radius([q.x, q.y, q.z], q.r) {
                 if let Some(report) = reports.get_mut(&s) {
                     report.queries.push(q.clone());
                 }
@@ -1394,7 +1402,7 @@ impl GroupWorld {
         }
         for ev in std::mem::take(&mut self.events) {
             if let Some(report) = self
-                .spatial_at(ev.x, ev.y)
+                .spatial_at([ev.x, ev.y, ev.z])
                 .and_then(|s| reports.get_mut(&s))
             {
                 report.events.push(ev);
@@ -1433,8 +1441,7 @@ impl GroupWorld {
                     owner: to,
                     previous_group: record.meta.previous_group,
                     until: tick + time::ticks_in(FORWARD_FOR_MS),
-                    x: e.x,
-                    y: e.y,
+                    position: e.position(),
                 },
             );
             let from = Facts {
@@ -1442,6 +1449,7 @@ impl GroupWorld {
                 group: self.group_id,
                 x: e.x,
                 y: e.y,
+                z: e.z,
                 tick: record.meta.last_tick,
             };
             let Some(bytes) = record.encode(&self.rules) else {
@@ -1472,7 +1480,7 @@ impl GroupWorld {
             entities: self
                 .entities
                 .values()
-                .map(|r| (r.entity.id, r.entity.x, r.entity.y))
+                .map(|r| (r.entity.id, r.entity.x, r.entity.y, r.entity.z))
                 .collect(),
             departures: self.departures.iter().copied().collect(),
             ..Heartbeat::default()
@@ -1528,10 +1536,6 @@ impl GroupWorld {
     }
 }
 
-fn distance(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt()
-}
-
 // ---- Fake lag (debug) ----
 
 /// Something a group received, held back while it has fake lag.
@@ -1541,6 +1545,7 @@ fn content_hash(e: &Entity) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     e.x.to_bits().hash(&mut h);
     e.y.to_bits().hash(&mut h);
+    e.z.to_bits().hash(&mut h);
     let mut parts: Vec<(&str, Vec<u8>)> = e
         .components
         .iter()

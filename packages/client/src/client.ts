@@ -14,6 +14,7 @@ import type {
   EntityId,
   GameEvent,
   Named,
+  Position,
   ProcessId,
   ProcessStats,
   ServerMsg,
@@ -25,7 +26,7 @@ import type {
 import { isCompact, SnapshotDecoder } from './snapshot.ts';
 
 /** A position the server reported, stamped with server time (ms). */
-export type Sample = { t: number; x: number; y: number };
+export type Sample = Position & { t: number };
 
 /** An entity in view. */
 export type Tracked<V> = {
@@ -81,16 +82,21 @@ function withToken(url: string, token: string | undefined): string {
 }
 
 /** Position at time t, linearly interpolated between the samples around it. */
-export function sampleAt(samples: Sample[], t: number): { x: number; y: number } {
+export function sampleAt(samples: Sample[], t: number): Position {
   if (t <= samples[0].t) return samples[0];
   for (let i = samples.length - 1; i >= 0; i--) {
     const a = samples[i];
     if (a.t <= t) {
       const b = samples[i + 1];
       if (!b) return a; // no newer data yet: hold the latest position
-      if (Math.hypot(b.x - a.x, b.y - a.y) > 3) return a; // a teleport (respawn): jump, don't slide
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dz = (b.z ?? 0) - (a.z ?? 0);
+      if (Math.hypot(dx, dy, dz) > 3) return a; // a teleport: hold until the new sample
       const k = (t - a.t) / (b.t - a.t);
-      return { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k };
+      const p: Position = { x: a.x + dx * k, y: a.y + dy * k };
+      if (a.z !== undefined || b.z !== undefined) p.z = (a.z ?? 0) + dz * k;
+      return p;
     }
   }
   return samples[samples.length - 1];
@@ -220,7 +226,7 @@ export class WorldmeshClient<V = Named, E = Named, W = Named, I = unknown, C = N
 
   /** Where to draw entity `id` this frame: your own on the predicted clock, others in the
    *  recent past. */
-  positionOf(id: EntityId, renderTime = this.renderTime()): { x: number; y: number } | undefined {
+  positionOf(id: EntityId, renderTime = this.renderTime()): Position | undefined {
     if (id === this.me) {
       const own = this.predictor?.position();
       if (own) return own;
@@ -361,6 +367,7 @@ export class WorldmeshClient<V = Named, E = Named, W = Named, I = unknown, C = N
       // JSON positions are f32 written as short decimals; round back to the exact f32.
       s.x = Math.fround(s.x);
       s.y = Math.fround(s.y);
+      if (s.z !== undefined || (this.world?.depth ?? 0) > 0) s.z = Math.fround(s.z ?? 0);
       let e = this.entities.get(s.id);
       if (!e) {
         e = { state: s, samples: [], lastSeen: serverTime };
@@ -371,7 +378,9 @@ export class WorldmeshClient<V = Named, E = Named, W = Named, I = unknown, C = N
       }
       e.state = s;
       e.lastSeen = serverTime;
-      e.samples.push({ t: serverTime, x: s.x, y: s.y });
+      const sample: Sample = { t: serverTime, x: s.x, y: s.y };
+      if (s.z !== undefined) sample.z = s.z;
+      e.samples.push(sample);
       while (e.samples.length > 2 && e.samples[0].t < serverTime - 1000) e.samples.shift(); // about a second
       if (s.id === this.me && this.predictor) {
         if (this.options.shouldPredict && !this.options.shouldPredict(s)) {

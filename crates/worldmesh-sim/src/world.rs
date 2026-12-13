@@ -716,6 +716,7 @@ impl Rules {
             kind: self.kind_name(e.kind).to_string(),
             x: e.x,
             y: e.y,
+            z: e.z,
             tick,
             components,
             character: e.character.clone(),
@@ -732,7 +733,7 @@ impl Rules {
             .ok_or_else(|| format!("its kind {:?} isn't registered", saved.kind))?;
         // Ids below SPAWNED_ID_START are players': a saved one is somebody's character.
         let player = saved.id < SPAWNED_ID_START;
-        let mut entity = Entity::new(saved.id, saved.x, saved.y, player, kind);
+        let mut entity = Entity::new(saved.id, [saved.x, saved.y, saved.z], player, kind);
         if player {
             entity.character = saved.character.clone();
         }
@@ -843,8 +844,20 @@ impl Rules {
         kind: u16,
         extras: &[Part],
     ) -> Option<Entity> {
+        self.new_entity_3d(id, [x, y, 0.0], player, kind, extras)
+    }
+
+    /// A new entity at this position, with its kind's components and any extras.
+    pub fn new_entity_3d(
+        &self,
+        id: EntityId,
+        position: [f32; 3],
+        player: bool,
+        kind: u16,
+        extras: &[Part],
+    ) -> Option<Entity> {
         let info = self.kinds.get(usize::from(kind))?;
-        let mut entity = Entity::new(id, x, y, player, kind);
+        let mut entity = Entity::new(id, position, player, kind);
         for c in &info.defaults.items {
             entity.put(c.clone_box());
         }

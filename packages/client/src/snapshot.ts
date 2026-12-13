@@ -12,6 +12,8 @@ import type { GameEvent, Named, Schema, Snapshot, SnapshotEntity } from './proto
 
 export const KIND_SNAPSHOT = 1;
 export const KIND_FULL = 2;
+const KIND_SNAPSHOT_3D = 3;
+const KIND_FULL_3D = 4;
 const POS = 1;
 const GROUP = 2;
 const SPATIAL = 4;
@@ -22,7 +24,7 @@ const GONE = 16;
 export const isCompact = (buf: ArrayBuffer) => {
   if (buf.byteLength === 0) return false;
   const kind = new Uint8Array(buf, 0, 1)[0];
-  return kind === KIND_SNAPSHOT || kind === KIND_FULL;
+  return kind === KIND_SNAPSHOT || kind === KIND_FULL || kind === KIND_SNAPSHOT_3D || kind === KIND_FULL_3D;
 };
 
 export class SnapshotDecoder<V = Named, E = Named> {
@@ -55,16 +57,16 @@ export class SnapshotDecoder<V = Named, E = Named> {
       return value;
     };
     const name = (list: string[], id: number) => list[id] ?? `#${id}`;
+    const kind = u8();
+    const hasDepth = kind === KIND_SNAPSHOT_3D || kind === KIND_FULL_3D;
+    if (kind === KIND_FULL || kind === KIND_FULL_3D) this.known.clear();
     const fields = (e: SnapshotEntity<Named>) => {
       const mask = u8();
       if (mask & POS) {
-        if (e.id === this.me) {
-          e.x = f32();
-          e.y = f32();
-        } else {
-          e.x = u16() / this.posScale;
-          e.y = u16() / this.posScale;
-        }
+        const axis = e.id === this.me ? f32 : () => u16() / this.posScale;
+        e.x = axis();
+        e.y = axis();
+        if (hasDepth) e.z = axis();
       }
       if (mask & GROUP) e.group = u16();
       if (mask & SPATIAL) e.spatial = u16();
@@ -79,7 +81,6 @@ export class SnapshotDecoder<V = Named, E = Named> {
       }
     };
 
-    if (u8() === KIND_FULL) this.known.clear();
     const tick = Number(v.getBigUint64(at, true));
     at += 8;
     for (let n = u16(); n > 0; n--) {

@@ -56,6 +56,8 @@ pub struct SpatialWorld {
     config: WorldConfig,
     /// Spatial Layer Cell owning each chunk.
     owners: Option<Vec<GroupId>>,
+    /// Bounds of the chunks this cell owns, expanded to cover events near a 3D view.
+    owned_bounds: Vec<([f32; 3], [f32; 3])>,
     /// Whether the orchestrator is using this cell at all.
     active: bool,
     draining: bool,
@@ -92,6 +94,7 @@ impl SpatialWorld {
             spatial_id,
             config,
             owners: None,
+            owned_bounds: Vec::new(),
             active: false,
             draining: false,
             term: 0,
@@ -128,7 +131,24 @@ impl SpatialWorld {
                         .enumerate()
                         .any(|(i, &owner)| owner == self.spatial_id && old.get(i) != Some(&owner))
                 });
-        self.owners = Some(assignment.owners.clone());
+        if self.owners.as_ref() != Some(&assignment.owners) {
+            let margin = if self.config.depth == 0 {
+                0.0
+            } else {
+                EVENT_MARGIN
+            };
+            self.owned_bounds = assignment
+                .owners
+                .iter()
+                .enumerate()
+                .filter(|&(_, owner)| *owner == self.spatial_id)
+                .map(|(i, _)| {
+                    let (min, max) = self.config.chunk_bounds_3d(i);
+                    (min.map(|v| v - margin), max.map(|v| v + margin))
+                })
+                .collect();
+            self.owners = Some(assignment.owners.clone());
+        }
         self.active = active;
         self.groups = assignment
             .groups
@@ -185,6 +205,7 @@ impl SpatialWorld {
                 id: e.id,
                 x: e.x,
                 y: e.y,
+                z: e.z,
                 group,
                 spatial,
                 player: e.player,
@@ -250,13 +271,13 @@ impl SpatialWorld {
             },
             trace: env.trace,
         });
-        let (Address::Area { x, y, r }, Kind::Action { .. }) = (env.to, &env.kind) else {
+        let (Address::Area { x, y, z, r }, Kind::Action { .. }) = (env.to, &env.kind) else {
             return;
         };
         let successors: BTreeSet<GroupId> = if !self.active {
             let Some(owners) = &self.owners else { return };
             self.config
-                .chunks_in_circle(x, y, r)
+                .chunks_in_sphere([x, y, z], r)
                 .into_iter()
                 .filter_map(|i| owners.get(i).copied())
                 .filter(|&g| g != 0 && g != self.spatial_id)
@@ -276,7 +297,10 @@ impl SpatialWorld {
         stats::AREAS.fetch_add(1, Relaxed);
         let mut groups: Vec<GroupId> = self
             .entities()
-            .filter(|e| e.id != env.from.id && distance(x, y, e.x, e.y) <= r + AREA_SLACK)
+            .filter(|e| {
+                e.id != env.from.id
+                    && self.config.distance([x, y, z], [e.x, e.y, e.z]) <= r + AREA_SLACK
+            })
             .map(|e| e.group)
             .collect();
         groups.extend(successors);
@@ -362,6 +386,7 @@ impl SpatialWorld {
                 id: q.id,
                 x: q.x,
                 y: q.y,
+                z: q.z,
                 r: q.r,
                 found: seen.len() as u32,
                 spatial: vec![self.spatial_id],
@@ -406,6 +431,7 @@ impl SpatialWorld {
                 id: e.id,
                 x: e.x,
                 y: e.y,
+                z: e.z,
                 group: e.group,
                 player: e.player,
                 kind: e.kind,
@@ -419,7 +445,7 @@ impl SpatialWorld {
             .flat_map(|(_, (_, list))| list.iter())
             .filter(|e| e.id != q.id)
             .filter_map(|e| {
-                let d = distance(q.x, q.y, e.x, e.y);
+                let d = self.config.distance([q.x, q.y, q.z], [e.x, e.y, e.z]);
                 (d <= q.r).then_some((d, e))
             })
             .collect();
@@ -441,15 +467,11 @@ impl SpatialWorld {
         out
     }
 
-    /// Could a player at (vx, vy) see any part of our area?
-    fn area_in_view(&self, vx: f32, vy: f32) -> bool {
-        let Some(owners) = &self.owners else {
-            return false;
-        };
-        owners.iter().enumerate().any(|(i, &o)| {
-            let (x0, y0, x1, y1) = self.config.chunk_bounds(i);
-            o == self.spatial_id && self.config.view.overlaps_box(vx, vy, x0, y0, x1, y1)
-        })
+    /// Could the viewer see any part of our area?
+    fn area_in_view(&self, viewer: [f32; 3]) -> bool {
+        self.owned_bounds
+            .iter()
+            .any(|&(min, max)| self.config.view.overlaps_chunk(viewer, min, max))
     }
 
     /// Each player's view of our area: what they can see, always their own entity if we hold
@@ -471,7 +493,8 @@ impl SpatialWorld {
             }
             let mut views = Vec::new();
             for v in viewers {
-                let overlaps = self.area_in_view(v.x, v.y);
+                let viewer = [v.x, v.y, v.z];
+                let overlaps = self.area_in_view(viewer);
                 let own = self.entities().any(|e| e.id == v.player);
                 let involved = events.iter().any(|ev| ev.involves.contains(&v.player));
                 if !overlaps && !own && !involved {
@@ -480,14 +503,14 @@ impl SpatialWorld {
                 watching += u64::from(overlaps);
                 let entities: Vec<ViewEntity> = self
                     .entities()
-                    .filter(|e| e.id == v.player || view.contains(v.x, v.y, e.x, e.y, 1.0))
+                    .filter(|e| e.id == v.player || view.contains_3d(viewer, [e.x, e.y, e.z], 1.0))
                     .cloned()
                     .collect();
                 let events: Vec<WireEvent> = events
                     .iter()
                     .filter(|ev| {
                         ev.involves.contains(&v.player)
-                            || view.contains(v.x, v.y, ev.x, ev.y, EVENT_MARGIN)
+                            || view.contains_3d(viewer, [ev.x, ev.y, ev.z], EVENT_MARGIN)
                     })
                     .map(|ev| WireEvent {
                         msg: ev.msg,
@@ -497,7 +520,7 @@ impl SpatialWorld {
                 let senses: Vec<SenseDebug> = self
                     .answered
                     .iter()
-                    .filter(|s| view.contains(v.x, v.y, s.x, s.y, EVENT_MARGIN))
+                    .filter(|s| view.contains_3d(viewer, [s.x, s.y, s.z], EVENT_MARGIN))
                     .cloned()
                     .collect();
                 views.push(CellView {
@@ -539,10 +562,6 @@ impl SpatialWorld {
             streams,
         }
     }
-}
-
-fn distance(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt()
 }
 
 /// A Spatial Layer Cell process.
@@ -764,6 +783,7 @@ mod tests {
         WorldConfig {
             width: 64,
             height: 64,
+            depth: 0,
             chunk_size: 8,
             view: ViewShape::Iso {
                 half_w: 32.0,
@@ -783,6 +803,7 @@ mod tests {
             chunk_size: 8,
             chunks_x: 8,
             chunks_y: 8,
+            chunks_z: 1,
             owners,
             spatial: vec![WEST, EAST],
             groups: vec![1, 2],
@@ -815,6 +836,7 @@ mod tests {
             id,
             x,
             y,
+            z: 0.0,
             player: id < 100,
             kind: 0,
             parts,
@@ -838,12 +860,13 @@ mod tests {
 
     fn area(sender: u32, x: f32, y: f32, r: f32) -> Envelope {
         Envelope {
-            to: Address::Area { x, y, r },
+            to: Address::Area { x, y, r, z: 0.0 },
             from: Facts {
                 id: sender,
                 group: 1,
                 x: 10.0,
                 y: 10.0,
+                z: 0.0,
                 tick: 1000,
             },
             via: 1,
@@ -933,6 +956,7 @@ mod tests {
             id: 100,
             x: 10.0,
             y: 10.0,
+            z: 0.0,
             r: 6.0,
             nearest: 0,
             target: None,
@@ -978,6 +1002,7 @@ mod tests {
             id: 100,
             x: 10.0,
             y: 10.0,
+            z: 0.0,
             r: 12.0,
             nearest: 3,
             target: Some(9),
@@ -1000,6 +1025,7 @@ mod tests {
             id: 100,
             x: 10.0,
             y: 10.0,
+            z: 0.0,
             r: 6.0,
             nearest: 0,
             target: None,
@@ -1022,6 +1048,7 @@ mod tests {
             id: 1,
             x: 0.0,
             y: 0.0,
+            z: 0.0,
             group: 2,
             player: false,
             kind: 0,
@@ -1164,11 +1191,13 @@ mod tests {
                     player: 2,
                     x: 20.0,
                     y: 20.0,
+                    z: 0.0,
                 },
                 Viewer {
                     player: 9,
                     x: 140.0,
                     y: 140.0,
+                    z: 0.0,
                 },
             ],
         });
@@ -1191,6 +1220,7 @@ mod tests {
                 player: 2,
                 x: 20.0,
                 y: 60.0,
+                z: 0.0,
             }],
         });
         let views = only(s.build_views(1001));
@@ -1204,6 +1234,7 @@ mod tests {
         r.events.push(EventAt {
             x: 20.0,
             y: 20.0,
+            z: 0.0,
             msg: 0,
             body: vec![0xa1, b'a'],
             involves: vec![],
@@ -1211,6 +1242,7 @@ mod tests {
         r.events.push(EventAt {
             x: 20.0,
             y: 20.0,
+            z: 0.0,
             msg: 0,
             body: vec![0xa1, b'b'],
             involves: vec![8],
@@ -1224,11 +1256,13 @@ mod tests {
                     player: 7,
                     x: 21.0,
                     y: 21.0,
+                    z: 0.0,
                 },
                 Viewer {
                     player: 8,
                     x: 5.0,
                     y: 60.0,
+                    z: 0.0,
                 },
             ],
         });
@@ -1252,7 +1286,12 @@ mod tests {
     }
 
     fn viewer(player: u32, x: f32, y: f32) -> Viewer {
-        Viewer { player, x, y }
+        Viewer {
+            player,
+            x,
+            y,
+            z: 0.0,
+        }
     }
 
     #[test]
