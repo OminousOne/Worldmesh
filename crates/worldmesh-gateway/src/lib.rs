@@ -178,8 +178,11 @@ struct Client {
     encoder: Encoder,
 }
 
+mod limits;
 mod sessions;
 
+pub use limits::GatewayLimits;
+use limits::{oversized_close, Traffic};
 use sessions::{ConnId, Revoked, Sessions};
 
 #[derive(Clone)]
@@ -189,6 +192,7 @@ struct AppState {
     rules: Arc<Rules>,
     config: WorldConfig,
     options: GatewayOptions,
+    limits: GatewayLimits,
     /// Encoded messages for every player (assignment changes).
     out: broadcast::Sender<Bytes>,
     /// This gateway's id: random, so any number can run.
@@ -227,10 +231,21 @@ impl Drop for DrainGuard {
     }
 }
 
+/// Run a gateway with the default inbound WebSocket limits.
 pub async fn run(
     nats: async_nats::Client,
     rules: Arc<Rules>,
     options: GatewayOptions,
+) -> Result<()> {
+    run_with_limits(nats, rules, options, GatewayLimits::default()).await
+}
+
+/// Run a gateway with custom inbound WebSocket limits.
+pub async fn run_with_limits(
+    nats: async_nats::Client,
+    rules: Arc<Rules>,
+    options: GatewayOptions,
+    limits: GatewayLimits,
 ) -> Result<()> {
     let mut shutdown = Shutdown::listen()?;
     let drain = Arc::new(Drain::default());
@@ -570,6 +585,7 @@ pub async fn run(
         config,
         drain: drain.clone(),
         options: options.clone(),
+        limits,
         out,
         gateway: gateway_id,
         ids,
@@ -841,6 +857,7 @@ async fn ws_handler(
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let connect = connection(&headers, query, from.to_string());
+    let ws = state.limits.apply(ws);
     match state.rules.connect(&connect) {
         Ok(account) => ws.on_upgrade(move |socket| async move {
             let _guard = guard;
@@ -897,8 +914,7 @@ async fn leave(nats: &async_nats::Client, sure: &Arc<Mutex<Unconfirmed>>, id: En
 }
 
 /// Tell a connection the world turned away why, then close it. No player id is taken and no
-/// join is published, so a rejected connection costs nothing but the handshake. Limiting how
-/// often one client may try is [issue #11](https://github.com/OminousOne/Worldmesh/issues/11).
+/// join is published, so a rejected connection costs nothing but the handshake.
 async fn reject(mut socket: WebSocket, reason: String) {
     if let Ok(bytes) = serde_json::to_vec(&ServerMsg::Rejected { reason }) {
         stats::WS_OUT.add(bytes.len());
@@ -1043,29 +1059,33 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
     let mut check = tokio::time::interval(Duration::from_secs(1));
     let mut missing_checks = 0u32;
     let mut sequence = 0u32;
+    let mut traffic = Traffic::new(state.limits);
 
-    loop {
+    let close = loop {
         let outgoing = tokio::select! {
             biased;
-            _ = kick.notified() => break,
+            _ = kick.notified() => break None,
             incoming = receiver.next() => {
-                let raw = match incoming {
-                    Some(Ok(Message::Text(text))) => Bytes::copy_from_slice(text.as_bytes()),
-                    Some(Ok(Message::Binary(bytes))) => bytes,
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                    Some(Ok(_)) => continue,
+                let message = match incoming {
+                    Some(Ok(Message::Close(_))) | None => break None,
+                    Some(Ok(message)) => message,
+                    Some(Err(err)) => break oversized_close(id, &err),
                 };
-                stats::WS_IN.add(raw.len());
+                let msg = match traffic.receive(id, message, time::current_tick(), Instant::now()) {
+                    Ok(Some(msg)) => msg,
+                    Ok(None) => continue,
+                    Err(close) => break Some(close),
+                };
                 let _publishing = state.publication.lock().await;
                 if !state.clients.lock().unwrap().get(&id).is_some_and(|client| client.conn == conn) {
-                    break;
+                    break None;
                 }
                 if sequence == u32::MAX - 1 {
-                    break;
+                    break None;
                 }
                 sequence += 1;
                 let seq = named.map(|_| (u64::from(generation) << 32) | u64::from(sequence));
-                handle_client_msg(&state, id, &raw, seq).await
+                handle_client_msg(&state, id, msg, seq).await
                     .and_then(|r| serde_json::to_vec(&r).ok()).map(Bytes::from)
             },
             Some(bytes) = snapshots.recv() => Some(bytes),
@@ -1075,13 +1095,13 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
                     warn!(id, skipped, "client lagging");
                     None
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+                Err(broadcast::error::RecvError::Closed) => break None,
             },
             _ = check.tick() => {
                 let _publishing = state.publication.lock().await;
                 let present = state.clients.lock().unwrap().get(&id)
                     .filter(|c| c.conn == conn).map(|c| c.present);
-                let Some(present) = present else { break };
+                let Some(present) = present else { break None };
                 missing_checks = if present { 0 } else { missing_checks + 1 };
                 if missing_checks >= REJOIN_AFTER_CHECKS {
                     if let Some(owner) = named {
@@ -1103,9 +1123,16 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
         if let Some(bytes) = outgoing {
             stats::WS_OUT.add(bytes.len());
             if sender.send(Message::Binary(bytes)).await.is_err() {
-                break;
+                break None;
             }
         }
+    };
+    if let Some(close) = close {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            sender.send(Message::Close(Some(close))),
+        )
+        .await;
     }
 
     stats::PLAYERS.fetch_sub(1, Ordering::Relaxed);
@@ -1212,15 +1239,15 @@ fn early_ms(tick: u64, sub: u8, substeps: u8, now_ms: u64) -> i64 {
 async fn handle_client_msg(
     state: &AppState,
     id: EntityId,
-    raw: &[u8],
+    msg: ClientMsg,
     seq: Option<u64>,
 ) -> Option<ServerMsg> {
     let envelope = |kind, traced| match seq {
         Some(seq) => from_player_sequence(id, kind, traced, seq),
         None => from_player(id, kind, traced),
     };
-    match serde_json::from_slice::<ClientMsg>(raw) {
-        Ok(ClientMsg::Input { tick, sub, input }) => {
+    match msg {
+        ClientMsg::Input { tick, sub, input } => {
             let input = match state.rules.input_from_json(input) {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -1260,7 +1287,7 @@ async fn handle_client_msg(
                 early_ms: early,
             })
         }
-        Ok(ClientMsg::Command { name, command }) => {
+        ClientMsg::Command { name, command } => {
             // Addressed to the player's own entity: the bus delivers it to whichever group
             // simulates them now, and the world's handlers decide what it does.
             let (msg, body) = match state.rules.command_from_json(&name, command) {
@@ -1273,11 +1300,11 @@ async fn handle_client_msg(
             send_player_envelope(state, envelope(Kind::Command { msg, body }, true)).await;
             None
         }
-        Ok(ClientMsg::Settings {
+        ClientMsg::Settings {
             compact,
             debug,
             stats,
-        }) => {
+        } => {
             if let Some(c) = state.clients.lock().unwrap().get_mut(&id) {
                 if c.compact != compact {
                     c.encoder.reset(); // the next snapshot sends everyone in full
@@ -1286,14 +1313,14 @@ async fn handle_client_msg(
             }
             None
         }
-        Ok(ClientMsg::Debug {
+        ClientMsg::Debug {
             set_groups,
             set_spatial,
             regroup,
             binary_bus,
             set_lag,
             set_loss,
-        }) => {
+        } => {
             if !state.options.allow_debug {
                 warn!(id, "debug commands are turned off on this gateway");
                 return None;
@@ -1317,10 +1344,6 @@ async fn handle_client_msg(
                 set_loss,
             };
             bus::publish(&state.nats, DEBUG_COMMANDS.to_string(), &cmd).await;
-            None
-        }
-        Err(err) => {
-            warn!(id, %err, "dropping malformed client message");
             None
         }
     }

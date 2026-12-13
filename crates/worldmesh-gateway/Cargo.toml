@@ -18,6 +18,8 @@ serde_bytes.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+# Match axum's WebSocket error type so capacity failures can return close code 1009.
+tungstenite = { version = "0.29", default-features = false }
 worldmesh-core = { path = "../worldmesh-core", version = "0.1.0" }
 worldmesh-sim = { path = "../worldmesh-sim", version = "0.1.0" }
 

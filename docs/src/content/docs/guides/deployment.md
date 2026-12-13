@@ -93,4 +93,6 @@ The number to watch is each group's and cell's **load**: the share of each tick 
 
 ## Not there yet
 
-A world without a [`connect` function](/Worldmesh/reference/world/#connections) lets in anyone who can reach a gateway: write one before you put a gateway on the internet. Even with one, nothing limits how often a client may connect or how much it may send ([#11](https://github.com/OminousOne/Worldmesh/issues/11)), NATS takes no credentials yet, so anything that reaches the bus can publish as any process ([#12](https://github.com/OminousOne/Worldmesh/issues/12)), and scaling is manual. The [issues](https://github.com/OminousOne/Worldmesh/issues) track what's next.
+A world without a [`connect` function](/Worldmesh/reference/world/#connections) lets in anyone who can reach a gateway. Write one before you put a gateway on the internet. The [gateway's size and rate limits](/Worldmesh/reference/configuration/#gateway) apply to each upgraded socket. If your game sends large messages or many inputs in a tick, set those limits for its traffic.
+
+NATS takes no credentials yet, so anything that reaches the bus can publish as any process ([#12](https://github.com/OminousOne/Worldmesh/issues/12)). Scaling is manual. The [issues](https://github.com/OminousOne/Worldmesh/issues) track what's next.

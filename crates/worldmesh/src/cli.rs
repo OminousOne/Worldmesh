@@ -14,6 +14,7 @@
 //! are the same for every process in a world.
 
 use std::sync::Arc;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -23,7 +24,7 @@ use tracing_subscriber::EnvFilter;
 
 use worldmesh_core::protocol::GroupId;
 use worldmesh_core::time;
-use worldmesh_gateway::GatewayOptions;
+use worldmesh_gateway::{GatewayLimits, GatewayOptions};
 use worldmesh_sim::group;
 use worldmesh_sim::world::World;
 use {
@@ -93,6 +94,18 @@ pub enum Role {
         /// without one, players leave as soon as their socket closes.
         #[arg(long, env = "LEAVE_AFTER_MS", default_value = "30000")]
         leave_after_ms: u64,
+        /// Maximum inbound WebSocket frame and reassembled message size in bytes.
+        #[arg(long, env = "MAX_WS_MESSAGE_BYTES", default_value_t = GatewayLimits::DEFAULT.max_message_bytes)]
+        max_ws_message_bytes: NonZeroUsize,
+        /// Inputs admitted per socket per server tick.
+        #[arg(long, env = "MAX_INPUTS_PER_TICK", default_value_t = GatewayLimits::DEFAULT.max_inputs_per_tick)]
+        max_inputs_per_tick: NonZeroU32,
+        /// Game commands admitted per socket in a rolling second.
+        #[arg(long, env = "MAX_COMMANDS_PER_SECOND", default_value_t = GatewayLimits::DEFAULT.max_commands_per_second)]
+        max_commands_per_second: NonZeroU32,
+        /// All inbound WebSocket messages admitted per socket in a rolling second.
+        #[arg(long, env = "MAX_WS_MESSAGES_PER_SECOND", default_value_t = GatewayLimits::DEFAULT.max_messages_per_second)]
+        max_ws_messages_per_second: NonZeroU32,
     },
     /// Run the orchestrator: picks the groups and Spatial Layer Cells in use and places entities.
     Orchestrator {
@@ -152,8 +165,12 @@ pub async fn run_with(world: World, cli: Cli) -> Result<()> {
             nats_monitor,
             allow_debug,
             leave_after_ms,
+            max_ws_message_bytes,
+            max_inputs_per_tick,
+            max_commands_per_second,
+            max_ws_messages_per_second,
         } => {
-            gateway::run(
+            gateway::run_with_limits(
                 nats,
                 rules,
                 GatewayOptions {
@@ -161,6 +178,12 @@ pub async fn run_with(world: World, cli: Cli) -> Result<()> {
                     nats_monitor,
                     allow_debug,
                     leave_after: Duration::from_millis(leave_after_ms),
+                },
+                GatewayLimits {
+                    max_message_bytes: max_ws_message_bytes,
+                    max_inputs_per_tick,
+                    max_commands_per_second,
+                    max_messages_per_second: max_ws_messages_per_second,
                 },
             )
             .await
@@ -267,6 +290,37 @@ mod tests {
         assert!(Cli::try_parse_from(["game", "group", "--group-id", "7"]).is_ok());
         assert!(Cli::try_parse_from(["game", "spatial"]).is_ok());
         assert!(Cli::try_parse_from(["game"]).is_err(), "a role is required");
+    }
+
+    #[test]
+    fn gateway_limits_accept_positive_overrides() {
+        let cli = Cli::try_parse_from([
+            "game",
+            "gateway",
+            "--max-ws-message-bytes",
+            "2048",
+            "--max-inputs-per-tick",
+            "4",
+            "--max-commands-per-second",
+            "20",
+            "--max-ws-messages-per-second",
+            "100",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.role,
+            Role::Gateway {
+                max_ws_message_bytes,
+                max_inputs_per_tick,
+                max_commands_per_second,
+                max_ws_messages_per_second,
+                ..
+            } if max_ws_message_bytes.get() == 2048
+                && max_inputs_per_tick.get() == 4
+                && max_commands_per_second.get() == 20
+                && max_ws_messages_per_second.get() == 100
+        ));
+        assert!(Cli::try_parse_from(["game", "gateway", "--max-inputs-per-tick", "0"]).is_err());
     }
 
     #[test]

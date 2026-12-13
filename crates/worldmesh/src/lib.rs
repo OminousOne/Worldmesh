@@ -49,7 +49,7 @@ pub use worldmesh_testing as testing;
 
 pub use cli::{run, run_with, Cli, Role};
 pub use config::{ViewShape, WorldConfig};
-pub use gateway::GatewayOptions;
+pub use gateway::{GatewayLimits, GatewayOptions};
 pub use protocol::{EntityId, GroupId, SPAWNED_ID_START};
 pub use worldmesh_sim::{
     Account, AnyComponent, Bundle, Category, Component, Connect, Entity, Incoming, Lifecycle, Me,

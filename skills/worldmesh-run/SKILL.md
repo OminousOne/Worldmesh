@@ -40,6 +40,8 @@ Gateways: run as many as you need behind a load balancer (no configuration; each
 
 Named connections can resume through any healthy gateway during the grace period. After normal expiry, a saved player receives a final checkpoint from the owning group before the next connection claims the character. The game can observe these transitions with `world.on_lifecycle`.
 
+Gateway limits apply to each WebSocket after it opens. Configure `MAX_WS_MESSAGE_BYTES`, `MAX_INPUTS_PER_TICK`, `MAX_COMMANDS_PER_SECOND`, and `MAX_WS_MESSAGES_PER_SECOND` for games that need limits beyond the defaults of 65,536 bytes, 32 inputs per tick, 60 commands per second, and 1,024 total messages per second.
+
 Groups and cells: manual for now, from the debug panel (Groups +/-, Spatial Layer Cells +/-, or type a number), which sends `{"t":"debug","set_groups":N}` / `set_spatial` to a gateway started with `--allow-debug`. More groups re-split entities (handed off live); more cells re-split the map (nothing handed off; capped by running cell processes). Watch each group's and cell's `load_pct` (share of each tick spent working) in the metrics (M): add groups or cells past about 50%.
 
 Run standby orchestrators on the same NATS bus and `STORE_URL`. The Postgres leadership lock keeps one active. For a rolling restart, start replacement capacity and send `SIGTERM` one process at a time. Group hosts hand off entities and finish outstanding work. Spatial Layer Cells finish forwarding after reassignment. Gateways stop accepting new sockets and wait for existing sockets and reconnect grace periods to finish.

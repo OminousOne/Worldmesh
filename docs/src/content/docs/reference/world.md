@@ -69,7 +69,7 @@ world.join(|player| match player.account.as_str() {
 - **Browsers can't put headers on a WebSocket**, so a browser sends its token in the URL: `@worldmesh/client`'s `token` option becomes `?token=`. The `Authorization` header is there for clients that can set one.
 - **Everything in `Connect` comes from the client.** Behind a proxy, `from` is the proxy's address, so read the header it sets instead.
 - **Return a stable account ID** for the authenticated player. Worldmesh uses it for sessions and saved characters. A game that needs to inspect it during simulation can copy it into a component when `join` runs.
-- **Nothing limits how often one client may try.** That's [per-player limits at the gateway](https://github.com/OminousOne/Worldmesh/issues/11).
+- **Each open socket has [size and rate limits](/Worldmesh/reference/configuration/#gateway).** Connection attempts go through the world's `connect` hook.
 
 ### Sessions
 

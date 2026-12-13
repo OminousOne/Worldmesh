@@ -94,6 +94,14 @@ Every option can also be set with the environment variable under it. The options
 | `--nats-monitor` <br /> `NATS_MONITOR` | NATS's monitoring address (`host:8222`), to show NATS in the metrics. None by default. |
 | `--allow-debug` <br /> `ALLOW_DEBUG` | Accept debug panel commands (scaling, fake lag, fake loss) from players. Off by default. Development only. |
 | `--leave-after-ms` <br /> `LEAVE_AFTER_MS` | How long a player's entity waits for them after their connection drops. Default 30,000. Only for worlds whose `connect` function names an account; without one, players leave at once. |
+| `--max-ws-message-bytes` <br /> `MAX_WS_MESSAGE_BYTES` | Maximum incoming WebSocket frame and reassembled message size. Default 65,536 bytes. |
+| `--max-inputs-per-tick` <br /> `MAX_INPUTS_PER_TICK` | Inputs admitted per connection in each gateway tick. Default 32. |
+| `--max-commands-per-second` <br /> `MAX_COMMANDS_PER_SECOND` | Game commands admitted per connection in a rolling second. Default 60. |
+| `--max-ws-messages-per-second` <br /> `MAX_WS_MESSAGES_PER_SECOND` | Total incoming messages admitted per connection in a rolling second. Default 1,024. Includes settings, debug, malformed messages, ping, and pong. |
+
+All four limits take positive integers. Input limits use the tick when the gateway receives the input. Applications that start the gateway directly can pass `GatewayLimits` to `worldmesh::gateway::run_with_limits`.
+
+The gateway logs oversized frames or messages and closes the socket with WebSocket code 1009. It drops messages over a rate limit, logs the start of a burst, and closes the socket with code 1008 on the eighth drop in five seconds. Named players can resume through the usual [session grace period](/Worldmesh/reference/world/#sessions) with a fresh connection budget.
 
 </div>
 
