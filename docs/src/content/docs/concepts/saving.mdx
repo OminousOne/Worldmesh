@@ -32,6 +32,8 @@ It isn't brought back when the world starts, though. A character with nobody con
 
 A live [session](/Worldmesh/reference/world/#sessions) keeps its existing entity. After its grace period or a world restart, the account returned by `connect` claims the latest character checkpoint. The account is the durable identity. Worldmesh restores the kind, position, and components under a new live entity ID without calling `join`.
 
+For a regular departure, a saved player gets a final checkpoint after the [`Leave` and `Despawn` hooks](/Worldmesh/reference/world/#lifecycle-hooks). A named session that expires waits for the final checkpoint before another connection can claim the character. The simulation keeps ticking while the writer saves it. An explicit `me.despawn()` during gameplay removes a saved entity's checkpoint.
+
 Rows created before account saving still load by entity ID. Those rows and anonymous checkpoints have no account to claim. If the account has no checkpoint, the gateway runs `join` as usual.
 
 ## Run with a store

@@ -14,6 +14,8 @@ use crate::recovery::{Lost, PlayerJoin};
 use crate::Orchestrator;
 
 const CLAIM_MS: u64 = 15_000;
+// Allow the owning group to send its next 500 ms heartbeat after the gateway releases.
+const DEPARTURE_REPORT_MS: u64 = 750;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Directory {
@@ -38,6 +40,8 @@ struct Entry {
     release: Option<Release>,
     #[serde(default)]
     released: bool,
+    #[serde(default)]
+    released_ms: u64,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -165,6 +169,7 @@ impl Orchestrator {
                         Release::Expire => {
                             if !entry.released {
                                 entry.released = true;
+                                entry.released_ms = time::world_ms();
                                 self.player_left(id);
                                 self.checkpoint().await?;
                             }
@@ -289,6 +294,7 @@ impl Orchestrator {
                     until_ms: Some(now + CLAIM_MS),
                     release: None,
                     released: false,
+                    released_ms: 0,
                 },
             );
             // Reserve the id before a retryable write rekeys a saved character.
@@ -381,8 +387,13 @@ impl Orchestrator {
             .iter()
             .filter(|(_, entry)| {
                 entry.released
+                    && now.saturating_sub(entry.released_ms) >= DEPARTURE_REPORT_MS
                     && !self.members.contains_key(&entry.id)
                     && !self.moves_sent.contains_key(&entry.id)
+                    && !self
+                        .groups
+                        .values()
+                        .any(|group| group.departures.contains(&entry.id))
             })
             .map(|(account, _)| account.clone())
             .collect();

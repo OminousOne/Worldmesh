@@ -52,9 +52,9 @@ pub use config::{ViewShape, WorldConfig};
 pub use gateway::GatewayOptions;
 pub use protocol::{EntityId, GroupId, SPAWNED_ID_START};
 pub use worldmesh_sim::{
-    Account, AnyComponent, Bundle, Category, Component, Connect, Entity, Incoming, Me, Message,
-    Nearby, Participant, Player, Plugin, Query, Rules, Spawn, Stage, Timed, To, TransactionContext,
-    TransactionError, TransactionOutcome, Wire, World,
+    Account, AnyComponent, Bundle, Category, Component, Connect, Entity, Incoming, Lifecycle, Me,
+    Message, Nearby, Participant, Player, Plugin, Query, Rules, Spawn, Stage, Timed, To,
+    TransactionContext, TransactionError, TransactionOutcome, Wire, World,
 };
 
 /// `#[derive(Component)]` and `#[derive(Message)]`. Name one with

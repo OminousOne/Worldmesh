@@ -34,13 +34,13 @@ use crate::me::{Incoming, Me, Requests};
 use crate::transaction::{
     Participant, Prepared, TransactionContext, TransactionOutcome, Transactions,
 };
-use crate::world::Rules;
+use crate::world::{Lifecycle, Rules};
 use worldmesh_core::config::WorldConfig;
 use worldmesh_core::protocol::{
     AckTo, Acks, Address, Assignment, BusKind, BusMsg, DebugReport, EntityId, Envelope, EventAt,
     Facts, GroupCommand, GroupCommandKind, GroupId, GroupReport, Heartbeat, HostCommand, Kind,
-    NewEntity, ProcessStats, Reported, Seen, SenseAnswers, SenseQuery, SpawnReceipt, SpawnRequest,
-    StreamKind, StreamMsg,
+    NewEntity, PlayerArrival, ProcessStats, Reported, Seen, SenseAnswers, SenseQuery, SpawnReceipt,
+    SpawnRequest, StreamKind, StreamMsg,
 };
 use worldmesh_core::reliable::{too_old, Handled, Target, Unconfirmed};
 use worldmesh_core::subjects::{
@@ -123,7 +123,7 @@ pub struct GroupWorld {
     /// Entities simulated here. A BTreeMap so iteration order is deterministic.
     entities: BTreeMap<EntityId, Record>,
     schedule: BTreeMap<EntityId, Schedule>,
-    /// Players who disconnected. Late handoffs and spawns for them are dropped.
+    /// Players who left. Block late spawns and loads, and finish a departure on an in-flight handoff.
     left: BTreeSet<EntityId>,
     /// Entities handed off recently. Envelopes for them are forwarded.
     moved: BTreeMap<EntityId, Moved>,
@@ -157,6 +157,8 @@ pub struct GroupWorld {
     transactions: Transactions,
     /// Changes to write to the store.
     saves: Vec<Change>,
+    /// Named sessions waiting for their final checkpoint to reach the store.
+    departures: BTreeSet<EntityId>,
     /// Saved entities the orchestrator asked us to bring back, to read from the store.
     loads: Vec<EntityId>,
     /// The game's events this tick, and where.
@@ -169,6 +171,11 @@ pub struct GroupWorld {
 
 impl GroupWorld {
     pub fn new(group_id: GroupId, rules: Arc<Rules>) -> Self {
+        Self::at_tick(group_id, rules, 0)
+    }
+
+    /// An empty group whose last simulated tick is `now`.
+    pub fn at_tick(group_id: GroupId, rules: Arc<Rules>, now: u64) -> Self {
         let config = rules.config;
         Self {
             group_id,
@@ -179,7 +186,7 @@ impl GroupWorld {
             groups: Vec::new(),
             term: 0,
             retired_groups: BTreeSet::new(),
-            now: 0,
+            now,
             entities: BTreeMap::new(),
             schedule: BTreeMap::new(),
             left: BTreeSet::new(),
@@ -200,6 +207,7 @@ impl GroupWorld {
             save_every: None,
             transactions: Transactions::default(),
             saves: Vec::new(),
+            departures: BTreeSet::new(),
             loads: Vec::new(),
             events: Vec::new(),
             spawns: Vec::new(),
@@ -257,6 +265,7 @@ impl GroupWorld {
     pub fn receive_transactions(&mut self, entries: Vec<Transaction>, tick: u64) {
         self.now = tick;
         let mut deliveries = Vec::new();
+        let mut leaving = Vec::new();
         for entry in &entries {
             let Some(outcome) = TransactionOutcome::ready(entry.decision, tick) else {
                 continue;
@@ -278,7 +287,14 @@ impl GroupWorld {
                     record.meta.saved = content_hash(&record.entity);
                 }
                 if prepared.leave {
-                    self.leave(id);
+                    leaving.push(id);
+                    deliveries.extend(
+                        prepared
+                            .deliveries
+                            .into_iter()
+                            .filter(|env| matches!(env.kind, Kind::Session { .. }))
+                            .map(|env| (id, env)),
+                    );
                 } else {
                     deliveries.extend(prepared.deliveries.into_iter().map(|env| (id, env)));
                 }
@@ -287,6 +303,9 @@ impl GroupWorld {
         deliveries.sort_by_key(|(_, env)| (env.from.tick, env.from.id, env.seq));
         for (id, env) in deliveries {
             self.apply_delivery(id, &env, tick);
+        }
+        for id in leaving {
+            self.leave(id);
         }
         for entry in &entries {
             self.notify_transaction_result(entry, tick);
@@ -481,6 +500,14 @@ impl GroupWorld {
                             meta: Meta::default(),
                         },
                     );
+                    if !self.rules.lifecycle.is_empty() {
+                        self.with_me(n.id, self.now, 0, &[], |me| {
+                            me.lifecycle(Lifecycle::Spawn);
+                            if me.player {
+                                me.lifecycle(Lifecycle::Join);
+                            }
+                        });
+                    }
                 }
             }
             GroupCommandKind::Release { moves } => {
@@ -507,7 +534,28 @@ impl GroupWorld {
     }
 
     fn leave(&mut self, id: EntityId) {
-        if self.entities.remove(&id).is_some() {
+        if let Some(mut record) = self.entities.remove(&id) {
+            let tick = self.now.max(record.meta.last_tick.saturating_add(1));
+            let (_, requests) = self.call_record(&mut record, tick, 0, &[], |me| {
+                if me.player {
+                    me.lifecycle(Lifecycle::Leave);
+                }
+                me.despawn();
+            });
+            self.carry_out(requests);
+            let entity = &record.entity;
+            if self.save_every.is_some() && self.rules.kind_saved(entity.kind) {
+                if entity.character.is_some() {
+                    self.departures.insert(id);
+                }
+                if let Some(saved) = (record.meta.saved != content_hash(entity))
+                    .then(|| self.rules.to_saved(entity, tick))
+                    .flatten()
+                {
+                    self.saves.push(Change::Save(saved));
+                    self.counters.saved += 1;
+                }
+            }
             info!(id, "player left");
         }
         self.schedule.remove(&id);
@@ -602,7 +650,7 @@ impl GroupWorld {
             _ if env.hops > 0 => BusKind::Forward,
             (Kind::Handoff { .. }, _) => BusKind::Handoff,
             (Kind::Input { .. }, _) => BusKind::Input,
-            (Kind::Command { .. }, _) => BusKind::Command,
+            (Kind::Command { .. } | Kind::Session { .. }, _) => BusKind::Command,
             (Kind::Action { .. }, Address::Area { .. }) => BusKind::Area,
             (Kind::Action { .. }, Address::Everyone) => BusKind::Broadcast,
             (Kind::Action { .. }, _) => BusKind::Action,
@@ -646,7 +694,9 @@ impl GroupWorld {
                     acks.handoffs.push(env.key());
                 }
             }
-            Kind::Command { .. } | Kind::Action { .. } => self.inbox.push(env),
+            Kind::Command { .. } | Kind::Action { .. } | Kind::Session { .. } => {
+                self.inbox.push(env);
+            }
         }
     }
 
@@ -657,7 +707,7 @@ impl GroupWorld {
         if self
             .entities
             .get(&id)
-            .is_some_and(|r| seq <= r.meta.input_seq)
+            .is_some_and(|r| seq <= r.meta.input_seq.max(r.meta.session_seq))
         {
             return;
         }
@@ -676,12 +726,20 @@ impl GroupWorld {
             return;
         };
         let id = record.entity.id;
-        if self.left.contains(&id)
-            || self
-                .entities
-                .get(&id)
-                .is_some_and(|current| current.meta.last_tick >= record.meta.last_tick)
+        if self
+            .entities
+            .get(&id)
+            .is_some_and(|current| current.meta.last_tick >= record.meta.last_tick)
         {
+            return;
+        }
+        if self.left.contains(&id) {
+            // The leave reached us before the record did. Use the arriving owner state
+            // for cleanup without starting to simulate that player here.
+            if record.entity.player && !too_old(record.meta.last_tick, self.now) {
+                self.entities.insert(id, record);
+                self.leave(id);
+            }
             return;
         }
         for (at_tick, sub, seq, input) in std::mem::take(&mut record.meta.pending) {
@@ -689,7 +747,15 @@ impl GroupWorld {
         }
         self.moved.remove(&id);
         record.meta.previous_group = previous_group;
+        let tick = self.now.max(record.meta.last_tick);
         self.entities.insert(id, record);
+        if !self.rules.lifecycle.is_empty() {
+            self.with_me(id, tick, 0, &[], |me| {
+                me.lifecycle(Lifecycle::Handoff {
+                    from: previous_group,
+                });
+            });
+        }
     }
 
     /// Confirmations from a process we sent sure envelopes to.
@@ -745,7 +811,7 @@ impl GroupWorld {
                 .filter_map(|((at, sub), (seq, bytes))| {
                     // Keep the order of scheduled sub-steps within one connection. Once a
                     // newer connection has applied an input, skip the old owner's pending inputs.
-                    if seq <= applied
+                    if seq <= applied.max(record.meta.session_seq)
                         || (record.entity.character.is_some() && seq >> 32 < newest >> 32)
                     {
                         return None;
@@ -828,31 +894,7 @@ impl GroupWorld {
         let Some(mut record) = self.entities.remove(&id) else {
             return false;
         };
-        let rules = self.rules.clone();
-        let mut requests = Requests::default();
-        let mut despawned = false;
-        {
-            let sensed: &[Seen] = match self.senses.get(&id) {
-                Some((_, s)) => s,
-                None => &[],
-            };
-            let Record { entity, meta } = &mut record;
-            let mut me = Me {
-                rules: &rules,
-                entity,
-                meta,
-                tick,
-                group: self.group_id,
-                trace,
-                others: &self.entities,
-                sensed,
-                inputs,
-                requests: &mut requests,
-                despawned: &mut despawned,
-                transactions_enabled: self.transactions.enabled,
-            };
-            f(&mut me);
-        }
+        let (despawned, requests) = self.call_record(&mut record, tick, trace, inputs, f);
         if despawned {
             self.schedule.remove(&id);
             self.senses.remove(&id);
@@ -867,6 +909,44 @@ impl GroupWorld {
         }
         self.carry_out(requests);
         !despawned
+    }
+
+    fn call_record(
+        &self,
+        record: &mut Record,
+        tick: u64,
+        trace: u64,
+        inputs: &[(u8, Vec<u8>)],
+        f: impl FnOnce(&mut Me<'_>),
+    ) -> (bool, Requests) {
+        let mut requests = Requests::default();
+        let mut despawned = false;
+        {
+            let sensed: &[Seen] = match self.senses.get(&record.entity.id) {
+                Some((_, s)) => s,
+                None => &[],
+            };
+            let Record { entity, meta } = record;
+            let mut me = Me {
+                rules: &self.rules,
+                entity,
+                meta,
+                tick,
+                group: self.group_id,
+                trace,
+                others: &self.entities,
+                sensed,
+                inputs,
+                requests: &mut requests,
+                despawned: &mut despawned,
+                transactions_enabled: self.transactions.enabled,
+            };
+            f(&mut me);
+            if me.despawned() {
+                me.lifecycle(Lifecycle::Despawn);
+            }
+        }
+        (despawned, requests)
     }
 
     /// What game code asked for during a callback.
@@ -1064,13 +1144,16 @@ impl GroupWorld {
             // landed: confirmed (where it's for us) but not applied.
             let stale = env.ack.is_some() && too_old(env.from.tick, tick);
             match (&env.to, &env.kind) {
-                (&Address::Entity { id }, Kind::Command { .. } | Kind::Action { .. }) => {
+                (
+                    &Address::Entity { id },
+                    Kind::Command { .. } | Kind::Action { .. } | Kind::Session { .. },
+                ) => {
                     if !self.entities.contains_key(&id) {
                         self.forward(id, env);
                         continue;
                     }
                     self.confirm(&env);
-                    if !stale && (!matches!(env.kind, Kind::Command { .. }) || env.from.id == id) {
+                    if !stale && (matches!(env.kind, Kind::Action { .. }) || env.from.id == id) {
                         self.deliver_to(id, &env, tick);
                     }
                 }
@@ -1120,7 +1203,12 @@ impl GroupWorld {
     }
 
     fn deliver_to(&mut self, id: EntityId, env: &Envelope, tick: u64) {
-        if !self.first_delivery(id, &env.from, env.seq, tick) {
+        // A gateway can attach while the group is still reading the character. The store
+        // advances the checkpoint tick during that read. Session generations, rather than
+        // that tick or the action replay filter, determine which notices are still due.
+        if !matches!(env.kind, Kind::Session { .. })
+            && !self.first_delivery(id, &env.from, env.seq, tick)
+        {
             return;
         }
         if let Some(prepared) = self.transactions.prepared.get_mut(&id) {
@@ -1132,6 +1220,30 @@ impl GroupWorld {
 
     fn apply_delivery(&mut self, id: EntityId, env: &Envelope, tick: u64) {
         match &env.kind {
+            Kind::Session { arrival, connected } => {
+                let Some(record) = self.entities.get_mut(&id) else {
+                    return;
+                };
+                let previous = record.meta.session_seq;
+                if !record.entity.player || env.from.group != 0 || env.seq <= previous {
+                    return;
+                }
+                record.meta.session_seq = env.seq;
+                self.with_me(id, tick, 0, &[], |me| {
+                    // A disconnect can overtake its own attach on a lossy bus. Carry the
+                    // arrival kind so both callbacks can still run in order.
+                    if env.seq >> 32 > previous >> 32 {
+                        match arrival {
+                            PlayerArrival::Spawned => {}
+                            PlayerArrival::Restored => me.lifecycle(Lifecycle::Join),
+                            PlayerArrival::Resumed => me.lifecycle(Lifecycle::Resume),
+                        }
+                    }
+                    if !connected {
+                        me.lifecycle(Lifecycle::Disconnect);
+                    }
+                });
+            }
             Kind::Command { msg, body } => {
                 let rules = self.rules.clone();
                 let Some(info) = rules.message(*msg) else {
@@ -1362,6 +1474,7 @@ impl GroupWorld {
                 .values()
                 .map(|r| (r.entity.id, r.entity.x, r.entity.y))
                 .collect(),
+            departures: self.departures.iter().copied().collect(),
             ..Heartbeat::default()
         }
     }
@@ -1468,6 +1581,11 @@ impl LagQueue {
 
 type LoadResult = (Vec<EntityId>, Result<Vec<SavedEntity>>);
 
+struct DepartureFlush {
+    players: Vec<EntityId>,
+    task: tokio::task::JoinHandle<Result<()>>,
+}
+
 /// One group in a host process: its world, its subscriptions, and its fake lag.
 struct Runner {
     world: GroupWorld,
@@ -1490,6 +1608,7 @@ struct Runner {
     /// The world's store and the process's writer, if it saves.
     saving: Option<(Arc<dyn Store>, Saver)>,
     transactions: Option<tokio::task::JoinHandle<(Exchange, Result<Vec<Transaction>>)>>,
+    departure_flush: Option<DepartureFlush>,
     /// Restores already in flight. Only one read per id can fence the store at a time.
     loading: BTreeSet<EntityId>,
     loaded: (UnboundedSender<LoadResult>, UnboundedReceiver<LoadResult>),
@@ -1512,7 +1631,7 @@ impl Runner {
         assignment: Option<&Assignment>,
         saving: Option<&Saving>,
     ) -> Result<Self> {
-        let mut world = GroupWorld::new(id, rules);
+        let mut world = GroupWorld::at_tick(id, rules, time::current_tick().saturating_sub(1));
         world.set_saving(saving.map(|s| time::ticks_in(s.every.as_millis() as u64)));
         if saving.is_some_and(|s| s.store.supports_transactions()) {
             world.enable_transactions();
@@ -1557,6 +1676,7 @@ impl Runner {
             loading: BTreeSet::new(),
             loaded: tokio::sync::mpsc::unbounded_channel(),
             transactions: None,
+            departure_flush: None,
         })
     }
 
@@ -1566,6 +1686,7 @@ impl Runner {
             && self.world.moved.is_empty()
             && self.spawns.is_empty()
             && self.loading.is_empty()
+            && self.world.departures.is_empty()
             && !self.lagging()
     }
 
@@ -1655,6 +1776,33 @@ impl Runner {
         }
     }
 
+    async fn poll_departures(&mut self) -> Result<()> {
+        let Some((_, saver)) = &self.saving else {
+            return Ok(());
+        };
+        if self
+            .departure_flush
+            .as_ref()
+            .is_some_and(|flush| flush.task.is_finished())
+        {
+            let flush = self
+                .departure_flush
+                .take()
+                .expect("finished departure write");
+            flush.task.await??;
+            for id in flush.players {
+                self.world.departures.remove(&id);
+            }
+        }
+        if self.departure_flush.is_none() && !self.world.departures.is_empty() {
+            let players = self.world.departures.iter().copied().collect();
+            let saver = saver.clone();
+            let task = tokio::spawn(async move { saver.flush().await });
+            self.departure_flush = Some(DepartureFlush { players, task });
+        }
+        Ok(())
+    }
+
     /// Send now, or after the fake lag.
     async fn send(&mut self, nats: &async_nats::Client, subject: String, payload: Vec<u8>) {
         let now = Instant::now();
@@ -1720,6 +1868,7 @@ impl Runner {
         if let Some((_, saver)) = &self.saving {
             saver.queue(self.world.take_saves());
         }
+        self.poll_departures().await?;
 
         // Reports first: an entity handed off this tick is still in this tick's report, and its
         // new group reports it from the next tick, so it never vanishes in between.
@@ -1795,6 +1944,9 @@ impl Drop for Runner {
     fn drop(&mut self) {
         if let Some(task) = &self.transactions {
             task.abort();
+        }
+        if let Some(flush) = &self.departure_flush {
+            flush.task.abort();
         }
     }
 }

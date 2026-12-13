@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::protocol::{
-    Address, EntityId, Envelope, Facts, Kind, SenseDebug, SpatialViews, ViewEntity, WireEvent,
+    Address, EntityId, Envelope, Facts, Kind, PlayerArrival, SenseDebug, SpatialViews, ViewEntity,
+    WireEvent,
 };
 use crate::{codec, time};
 
@@ -54,6 +55,18 @@ pub fn merge_view(
 /// An envelope from a player (through a gateway) to their own entity.
 pub fn from_player(id: EntityId, kind: Kind, traced: bool) -> Envelope {
     from_player_sequence(id, kind, traced, SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+/// A session notification uses the first or last sequence of its connection's generation.
+pub fn player_session(
+    id: EntityId,
+    generation: u32,
+    arrival: PlayerArrival,
+    connected: bool,
+) -> Envelope {
+    let phase = if connected { 0 } else { u32::MAX };
+    let seq = (u64::from(generation) << 32) | u64::from(phase);
+    from_player_sequence(id, Kind::Session { arrival, connected }, false, seq)
 }
 
 /// A named session uses a sequence that continues across gateway changes.

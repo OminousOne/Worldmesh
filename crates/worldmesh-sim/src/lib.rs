@@ -19,4 +19,4 @@ pub use component::{AnyComponent, Bundle, Component, Message, Wire};
 pub use entity::{Entity, Spawn};
 pub use me::{Incoming, Me, Nearby, Query, Timed, To};
 pub use transaction::{Participant, TransactionContext, TransactionError, TransactionOutcome};
-pub use world::{Account, Category, Connect, Player, Plugin, Rules, Stage, World};
+pub use world::{Account, Category, Connect, Lifecycle, Player, Plugin, Rules, Stage, World};

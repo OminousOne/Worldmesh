@@ -25,11 +25,11 @@ use serde::Serialize;
 use worldmesh_core::config::{partition, WorldConfig};
 use worldmesh_core::protocol::{
     AckTo, Acks, Assignment, EntityId, Envelope, GroupCommand, GroupCommandKind, GroupId, Kind,
-    NewEntity, SpatialViews, Viewer, Viewers, WireEvent, SPAWNED_ID_START,
+    NewEntity, PlayerArrival, SpatialViews, Viewer, Viewers, WireEvent, SPAWNED_ID_START,
 };
 use worldmesh_core::reliable::{Target, Unconfirmed};
 use worldmesh_core::subjects::{BROADCAST, SPATIAL_ID_BIT};
-use worldmesh_core::views::{from_player, merge_view};
+use worldmesh_core::views::{from_player, from_player_sequence, merge_view, player_session};
 use worldmesh_core::{codec, time};
 use worldmesh_sim::group::GroupWorld;
 use worldmesh_sim::world::{Category, Rules, World};
@@ -79,6 +79,11 @@ enum Msg {
     Acks(Acks),
 }
 
+struct Connection {
+    generation: u32,
+    sequence: u32,
+}
+
 /// A whole world in one process. See the [module docs](self).
 pub struct TestWorld {
     rules: Arc<Rules>,
@@ -102,6 +107,7 @@ pub struct TestWorld {
     /// Every cell's views from the last step.
     views: Vec<SpatialViews>,
     viewers: BTreeSet<EntityId>,
+    named: BTreeMap<EntityId, Connection>,
     assignment: Assignment,
     /// Where saved kinds are saved, and how often each entity is checked (in ticks).
     store: Option<Arc<MemoryStore>>,
@@ -143,7 +149,7 @@ impl TestWorld {
         let groups = group_ids
             .iter()
             .map(|&id| {
-                let mut g = GroupWorld::new(id, rules.clone());
+                let mut g = GroupWorld::at_tick(id, rules.clone(), FIRST_TICK);
                 g.set_assignment(&assignment);
                 (id, g)
             })
@@ -174,6 +180,7 @@ impl TestWorld {
             events: Vec::new(),
             views: Vec::new(),
             viewers: BTreeSet::new(),
+            named: BTreeMap::new(),
         }
     }
 
@@ -220,7 +227,7 @@ impl TestWorld {
             .expect("restart needs a store: call save_to first");
         let every = Some(self.save_every);
         for (&id, g) in self.groups.iter_mut() {
-            *g = GroupWorld::new(id, self.rules.clone());
+            *g = GroupWorld::at_tick(id, self.rules.clone(), self.tick);
             g.set_assignment(&self.assignment);
             g.set_saving(every);
             g.enable_transactions();
@@ -236,6 +243,7 @@ impl TestWorld {
         self.events.clear();
         self.views.clear();
         self.viewers.clear();
+        self.named.clear();
         let ids: Vec<EntityId> = futures::executor::block_on(store.index())
             .expect("the memory store lists")
             .into_iter()
@@ -338,6 +346,15 @@ impl TestWorld {
             account: account.to_string(),
             started_ms: self.tick * worldmesh_core::time::tick_ms(),
         });
+        if character.is_some() {
+            self.named.insert(
+                player,
+                Connection {
+                    generation: 1,
+                    sequence: 0,
+                },
+            );
+        }
         let spawn = self.rules.join(&Player::new(player, account));
         let (kind, parts) = self
             .rules
@@ -390,9 +407,51 @@ impl TestWorld {
         });
     }
 
-    /// A player disconnects: their entity is removed wherever it is.
+    /// A socket closes. A named player keeps their entity and receives a disconnect hook
+    /// through the simulated bus. An anonymous player leaves immediately.
+    pub fn disconnect(&mut self, player: EntityId) {
+        if let Some(connection) = self.named.get(&player) {
+            if self.viewers.remove(&player) {
+                let arrival = if connection.generation == 1 {
+                    PlayerArrival::Spawned
+                } else {
+                    PlayerArrival::Resumed
+                };
+                self.send_player(player_session(
+                    player,
+                    connection.generation,
+                    arrival,
+                    false,
+                ));
+            }
+        } else {
+            self.leave(player);
+        }
+    }
+
+    /// Take over a live named player's entity. The resume hook travels on the simulated bus.
+    /// Call [`TestWorld::leave`] when you want to end a disconnected player's grace period.
+    pub fn resume(&mut self, player: EntityId) {
+        let connection = self
+            .named
+            .get_mut(&player)
+            .expect("a named player with a live session");
+        connection.generation += 1;
+        connection.sequence = 0;
+        let generation = connection.generation;
+        self.viewers.insert(player);
+        self.send_player(player_session(
+            player,
+            generation,
+            PlayerArrival::Resumed,
+            true,
+        ));
+    }
+
+    /// End the player's session and remove their entity wherever it is.
     pub fn leave(&mut self, player: EntityId) {
         self.viewers.remove(&player);
+        self.named.remove(&player);
         for g in self.groups.values_mut() {
             g.command(GroupCommand {
                 term: 0,
@@ -411,7 +470,7 @@ impl TestWorld {
     /// A player's input for sub-step `sub` of tick `tick`.
     pub fn input_at(&mut self, player: EntityId, tick: u64, sub: u8, input: impl Serialize) {
         let input = codec::to_bytes(&input).expect("the input encodes");
-        let mut env = from_player(
+        let env = self.player_envelope(
             player,
             Kind::Input {
                 at_tick: tick,
@@ -420,17 +479,10 @@ impl TestWorld {
             },
             false,
         );
-        env.from.tick = self.tick;
         // As the gateway does: sure, and replacing any earlier input still unconfirmed.
-        env.ack = Some(AckTo::Gateway(GATEWAY));
         self.sure
             .retain(|e| !(e.to == env.to && matches!(e.kind, Kind::Input { .. })));
-        self.sure
-            .track(&env, vec![Target::entity(player)], self.tick);
-        self.pending.push((
-            worldmesh_core::subjects::entity_subject(player),
-            Msg::Envelope(env),
-        ));
+        self.send_player(env);
     }
 
     /// A player's command, handled by their entity on the next tick. Panics if `C` isn't
@@ -447,7 +499,23 @@ impl TestWorld {
             C::NAME
         );
         let body = codec::to_bytes(&command).expect("the command encodes");
-        let mut env = from_player(player, Kind::Command { msg, body }, true);
+        let env = self.player_envelope(player, Kind::Command { msg, body }, true);
+        self.send_player(env);
+    }
+
+    fn player_envelope(&mut self, player: EntityId, kind: Kind, traced: bool) -> Envelope {
+        match self.named.get_mut(&player) {
+            Some(connection) => {
+                connection.sequence += 1;
+                let seq = (u64::from(connection.generation) << 32) | u64::from(connection.sequence);
+                from_player_sequence(player, kind, traced, seq)
+            }
+            None => from_player(player, kind, traced),
+        }
+    }
+
+    fn send_player(&mut self, mut env: Envelope) {
+        let player = env.from.id;
         env.from.tick = self.tick;
         env.ack = Some(AckTo::Gateway(GATEWAY));
         self.sure
@@ -787,6 +855,101 @@ mod transactions;
 mod tests {
     use super::*;
     use worldmesh_sim::test_game::{self, Command, Health, Hurt, Input, Log};
+    use worldmesh_sim::Lifecycle;
+
+    #[test]
+    fn named_session_hooks_follow_the_owner_when_presence_and_handoff_are_retried() {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut world = test_game::world();
+        world.on_lifecycle({
+            let observed = observed.clone();
+            move |me, event| observed.lock().unwrap().push((me.group(), event))
+        });
+        let mut w = TestWorld::new(world, 2, 2);
+        let player = w.join_as(1, "ada");
+        w.step();
+
+        w.lose(100);
+        w.hand_off(player, 2);
+        w.disconnect(player);
+        w.step();
+        assert!(w.dropped() > 0);
+        w.lose(25);
+        assert!(w.run_until(65, |w| w.group_of(player) == Some(2)
+            && w.unconfirmed() == 0));
+        w.resume(player);
+        assert!(w.run_until(65, |w| w.unconfirmed() == 0));
+        w.disconnect(player);
+        assert!(w.run_until(65, |w| w.unconfirmed() == 0));
+        w.leave(player);
+        w.leave(player);
+        w.step();
+
+        assert!(w.entity(player).is_none());
+        assert_eq!(
+            *observed.lock().unwrap(),
+            [
+                (1, Lifecycle::Spawn),
+                (1, Lifecycle::Join),
+                (2, Lifecycle::Handoff { from: 1 }),
+                (2, Lifecycle::Disconnect),
+                (2, Lifecycle::Resume),
+                (2, Lifecycle::Disconnect),
+                (2, Lifecycle::Leave),
+                (2, Lifecycle::Despawn),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_departure_hook_changes_the_saved_character_and_a_restore_does_not_replay_spawn() {
+        let mut world = test_game::world();
+        world.saved("unit").on_lifecycle(|me, event| match event {
+            Lifecycle::Spawn => me.get_mut::<Health>().unwrap().0 += 1,
+            Lifecycle::Leave => me.get_mut::<Health>().unwrap().0 += 5,
+            Lifecycle::Despawn => me.get_mut::<Health>().unwrap().0 += 10,
+            _ => {}
+        });
+        let store = Arc::new(MemoryStore::default());
+        let mut w = TestWorld::new(world, 2, 2);
+        w.save_to(store.clone());
+        let player = w.join_as(1, "ada");
+        let npc = w.spawn_in(2, Spawn::new("unit", 20.0, 20.0));
+        w.step();
+        w.leave(player);
+        w.step();
+        let saved = store
+            .entities()
+            .into_iter()
+            .find(|row| row.id == player)
+            .unwrap();
+        assert_eq!(
+            saved.components.get("health"),
+            Some(&serde_json::json!(116)),
+        );
+        w.restart();
+        assert_eq!(hp(&w, npc), 101);
+        assert!(w.entity(player).is_none());
+    }
+
+    #[test]
+    fn a_game_despawn_runs_the_hook_without_a_session_leave() {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut world = test_game::world();
+        world.on_lifecycle({
+            let observed = observed.clone();
+            move |_, event| observed.lock().unwrap().push(event)
+        });
+        let mut w = TestWorld::new(world, 1, 1);
+        let player = w.join(1);
+        w.command(player, Command::Vanish);
+        w.step();
+        assert!(w.entity(player).is_none());
+        assert_eq!(
+            *observed.lock().unwrap(),
+            [Lifecycle::Spawn, Lifecycle::Join, Lifecycle::Despawn]
+        );
+    }
 
     fn hp(w: &TestWorld, id: EntityId) -> i32 {
         w.entity(id).unwrap().get::<Health>().unwrap().0

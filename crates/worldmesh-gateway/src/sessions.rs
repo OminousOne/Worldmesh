@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, Notify};
 use worldmesh_core::protocol::{
-    EntityId, SessionChange, SessionOwner, SessionRequest, SessionResult,
+    EntityId, PlayerArrival, SessionChange, SessionOwner, SessionRequest, SessionResult,
+    SessionStart,
 };
 use worldmesh_core::time;
 
@@ -169,6 +170,14 @@ pub(crate) fn owner(gateway: u32, connection: ConnId) -> SessionOwner {
     }
 }
 
+pub(crate) fn arrival(start: SessionStart, generation: u32) -> PlayerArrival {
+    match (start, generation) {
+        (SessionStart::Fresh, _) => PlayerArrival::Spawned,
+        (SessionStart::Saved, 1) => PlayerArrival::Restored,
+        _ => PlayerArrival::Resumed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,6 +192,26 @@ mod tests {
 
     fn kick() -> Arc<Notify> {
         Arc::new(Notify::new())
+    }
+
+    #[test]
+    fn the_first_saved_claim_joins_and_a_later_takeover_resumes() {
+        assert!(matches!(
+            arrival(SessionStart::Saved, 1),
+            PlayerArrival::Restored
+        ));
+        assert!(matches!(
+            arrival(SessionStart::Saved, 2),
+            PlayerArrival::Resumed
+        ));
+        assert!(matches!(
+            arrival(SessionStart::Live, 2),
+            PlayerArrival::Resumed
+        ));
+        assert!(matches!(
+            arrival(SessionStart::Fresh, 2),
+            PlayerArrival::Spawned
+        ));
     }
 
     #[test]

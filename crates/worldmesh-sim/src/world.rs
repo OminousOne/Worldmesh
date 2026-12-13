@@ -22,7 +22,7 @@ use serde::Serialize;
 use serde_json::Value;
 use worldmesh_core::codec;
 use worldmesh_core::config::WorldConfig;
-use worldmesh_core::protocol::{EntityId, Part, Schema, SPAWNED_ID_START};
+use worldmesh_core::protocol::{EntityId, GroupId, Part, Schema, SPAWNED_ID_START};
 use worldmesh_store::SavedEntity;
 
 use crate::component::{decode_component, AnyComponent, Bundle, Component, Message, Wire};
@@ -53,15 +53,34 @@ pub enum Stage {
     Last,
 }
 
+/// A change in an entity's life, delivered on the Server Entity Group that owns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lifecycle {
+    /// A new entity was placed. For a new player this runs before `Join`.
+    Spawn,
+    /// The entity is about to be removed.
+    Despawn,
+    /// The entity arrived in another group. `Me::group()` is its new group.
+    Handoff { from: GroupId },
+    /// A new player entity, including a character claimed from a saved checkpoint.
+    Join,
+    /// A named player's socket closed and their entity is staying through the grace period.
+    Disconnect,
+    /// A connection took over the live player entity.
+    Resume,
+    /// A player entity is leaving the world. Runs before `Despawn`.
+    Leave,
+}
+
 pub(crate) type System = Arc<dyn Fn(&mut Me<'_>) + Send + Sync>;
+pub(crate) type LifecycleHandler = Arc<dyn Fn(&mut Me<'_>, Lifecycle) + Send + Sync>;
 pub(crate) type CommandHandler = Arc<dyn Fn(&mut Me<'_>, &dyn Any) + Send + Sync>;
 pub(crate) type ActionHandler = Arc<dyn Fn(&mut Me<'_>, &dyn Any, &Incoming) + Send + Sync>;
 type JoinFn = Arc<dyn Fn(&Player) -> Spawn + Send + Sync>;
 type ConnectFn = Arc<dyn Fn(&Connect) -> Result<Account, String> + Send + Sync>;
 
-/// Who connected, as the game's own name for them: an account id, a player name, whatever the
-/// game's login returns. Worldmesh carries it to [`World::join`] and keeps nothing: if the
-/// game wants it on the entity, it puts it there itself (`Spawn::with`).
+/// The identity returned by the game's login. Worldmesh uses it to resume named sessions
+/// and claim saved characters, and passes it to [`World::join`].
 #[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Account(String);
 
@@ -206,6 +225,7 @@ pub struct World {
     messages: Vec<MessageInfo>,
     kinds: Vec<KindInfo>,
     systems: Vec<SystemInfo>,
+    lifecycle: Vec<LifecycleHandler>,
     transactions: HashMap<&'static str, Handlers>,
     input: Option<(TypeId, FromJson)>,
     connect: Option<ConnectFn>,
@@ -221,6 +241,7 @@ impl World {
             messages: Vec::new(),
             kinds: Vec::new(),
             systems: Vec::new(),
+            lifecycle: Vec::new(),
             transactions: HashMap::new(),
             input: None,
             connect: None,
@@ -518,6 +539,16 @@ impl World {
         self
     }
 
+    /// React to entity and player lifecycle changes using the owning entity's [`Me`].
+    /// Handlers run in registration order and can read and change components.
+    pub fn on_lifecycle(
+        &mut self,
+        handler: impl Fn(&mut Me<'_>, Lifecycle) + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.lifecycle.push(Arc::new(handler));
+        self
+    }
+
     /// Something every player gets when they connect (the map, say), under `key`.
     pub fn welcome(&mut self, key: &str, value: impl Serialize) -> &mut Self {
         let value = serde_json::to_value(value).expect("the welcome value converts to JSON");
@@ -533,6 +564,7 @@ impl World {
             messages,
             kinds,
             systems,
+            lifecycle,
             transactions,
             input,
             connect,
@@ -582,6 +614,7 @@ impl World {
             kinds,
             kind_ids,
             systems: staged,
+            lifecycle,
             transactions,
             input: input.map(|(_, f)| f),
             connect,
@@ -603,6 +636,7 @@ pub struct Rules {
     kinds: Vec<KindInfo>,
     kind_ids: HashMap<String, u16>,
     pub(crate) systems: [Vec<(Option<TypeId>, System)>; 3],
+    pub(crate) lifecycle: Vec<LifecycleHandler>,
     pub(crate) transactions: HashMap<&'static str, Handlers>,
     input: Option<FromJson>,
     connect: Option<ConnectFn>,

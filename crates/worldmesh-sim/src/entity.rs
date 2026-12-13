@@ -163,6 +163,9 @@ pub(crate) struct Meta {
     /// Sender of the last handoff, for actions forwarded along that handoff.
     #[serde(default)]
     pub previous_group: u32,
+    /// The last applied gateway lifecycle message, ordered by session generation and phase.
+    #[serde(default)]
+    pub session_seq: u64,
 }
 
 /// An entity and its bookkeeping, as simulated by a group.

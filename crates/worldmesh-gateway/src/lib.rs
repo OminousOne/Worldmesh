@@ -46,7 +46,8 @@ use crate::snapshot::Encoder;
 use worldmesh_core::config::WorldConfig;
 use worldmesh_core::protocol::{
     AckTo, Acks, Address, Assignment, ClientMsg, DebugCommand, DebugReport, EntityId, GroupCommand,
-    GroupCommandKind, JoinRequest, Kind, PlayerIdRequest, PlayerIds, ProcessStats, SessionChange, SessionOwner, SessionReply, SessionRequest, SessionResult, SessionStart,
+    GroupCommandKind, JoinRequest, Kind, PlayerArrival, PlayerIdRequest, PlayerIds, ProcessStats,
+    SessionChange, SessionOwner, SessionReply, SessionRequest, SessionResult, SessionStart,
     SenseDebug, ServerMsg, SnapshotEntity, SpatialViews, StreamKind, StreamMsg, ViewEntity, Viewer,
     Viewers, WireEvent,
 };
@@ -60,7 +61,7 @@ use worldmesh_sim::world::{Account, Connect, Player, Rules};
 pub mod snapshot;
 
 use worldmesh_core::shutdown::Shutdown;
-use worldmesh_core::views::{from_player, from_player_sequence, merge_view};
+use worldmesh_core::views::{from_player, from_player_sequence, merge_view, player_session};
 use worldmesh_core::{bus, codec, stats, time};
 
 /// Longest to wait after a tick boundary for every Spatial Layer Cell's views (they wait up
@@ -548,7 +549,7 @@ pub async fn run(
                             due
                         };
                         for env in &due.lost {
-                            warn!(player = env.from.id, "a command or input was never confirmed by the player's group");
+                            warn!(player = env.from.id, "a player message was never confirmed by the player's group");
                         }
                         for (subject, env) in due.resend {
                             bus::publish(&nats, subject, &env).await;
@@ -949,6 +950,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
         };
         (id, SessionStart::Fresh, 0, (0.0, 0.0))
     };
+    let arrival = sessions::arrival(start, generation);
     let player = Player::new(id, account);
     let join = if start == SessionStart::Fresh {
         let Some(join) = join_request(&state.rules, state.gateway, &player, named) else {
@@ -1020,6 +1022,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
             bus::publish(&state.nats, JOINS.to_owned(), join).await;
         }
         if let Some(owner) = named {
+            if !matches!(arrival, PlayerArrival::Spawned) {
+                send_player_envelope(&state, player_session(id, generation, arrival, true)).await;
+            }
             bus::publish(
                 &state.nats,
                 SESSIONS.to_owned(),
@@ -1053,6 +1058,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
                 stats::WS_IN.add(raw.len());
                 let _publishing = state.publication.lock().await;
                 if !state.clients.lock().unwrap().get(&id).is_some_and(|client| client.conn == conn) {
+                    break;
+                }
+                if sequence == u32::MAX - 1 {
                     break;
                 }
                 sequence += 1;
@@ -1112,6 +1120,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
     };
     let Some(client) = disconnected else { return };
     if let Some(owner) = named {
+        send_player_envelope(&state, player_session(id, generation, arrival, false)).await;
         let until = time::world_ms().saturating_add(state.options.leave_after.as_millis() as u64);
         state
             .sessions
@@ -1142,6 +1151,18 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
         leave(&state.nats, &state.sure, id).await;
     }
 }
+
+async fn send_player_envelope(state: &AppState, mut env: worldmesh_core::protocol::Envelope) {
+    let id = env.from.id;
+    env.ack = Some(AckTo::Gateway(state.gateway));
+    state
+        .sure
+        .lock()
+        .unwrap()
+        .track(&env, vec![Target::entity(id)], time::current_tick());
+    bus::publish(&state.nats, entity_subject(id), &env).await;
+}
+
 /// Subscribe to `subject` while `wanted`, and drop the subscription (unsubscribing) when not.
 async fn follow<T>(
     nats: &async_nats::Client,
@@ -1249,14 +1270,7 @@ async fn handle_client_msg(
                     return None;
                 }
             };
-            let mut env = envelope(Kind::Command { msg, body }, true);
-            env.ack = Some(AckTo::Gateway(state.gateway));
-            state
-                .sure
-                .lock()
-                .unwrap()
-                .track(&env, vec![Target::entity(id)], time::current_tick());
-            bus::publish(&state.nats, entity_subject(id), &env).await;
+            send_player_envelope(state, envelope(Kind::Command { msg, body }, true)).await;
             None
         }
         Ok(ClientMsg::Settings {

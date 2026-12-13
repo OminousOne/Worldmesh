@@ -353,6 +353,9 @@ pub struct Heartbeat {
     /// A drained host or cell has finished its work and is exiting.
     #[serde(default)]
     pub departed: bool,
+    /// Named players whose final checkpoint still needs to reach the store.
+    #[serde(default)]
+    pub departures: Vec<EntityId>,
 }
 
 /// Orchestrator -> one group process: start these groups, stop these.
@@ -633,6 +636,15 @@ pub struct Facts {
     pub tick: u64,
 }
 
+/// How this connection obtained its player entity.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayerArrival {
+    Spawned,
+    Restored,
+    Resumed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "k", rename_all = "snake_case")]
 pub enum Kind {
@@ -654,6 +666,11 @@ pub enum Kind {
         msg: u16,
         #[serde(with = "serde_bytes")]
         body: Vec<u8>,
+    },
+    /// A named connection coming or going. Uses the same delivery path as a player command.
+    Session {
+        arrival: PlayerArrival,
+        connected: bool,
     },
     /// The game's action, from one entity to its address.
     Action {

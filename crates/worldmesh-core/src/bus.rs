@@ -501,6 +501,7 @@ mod tests {
             groups: vec![3, 4],
             draining: true,
             departed: false,
+            departures: vec![2],
         });
     }
 

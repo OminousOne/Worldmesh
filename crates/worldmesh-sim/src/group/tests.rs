@@ -320,6 +320,122 @@ fn a_late_handoff_for_a_departed_player_is_dropped() {
 }
 
 #[test]
+fn a_departure_that_overtakes_a_handoff_uses_the_record_once_for_cleanup() {
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut rules = crate::test_game::world();
+    rules.on_lifecycle({
+        let events = events.clone();
+        move |me, event| events.lock().unwrap().push((me.group(), event))
+    });
+    let rules = rules.build();
+    let mut old = GroupWorld::at_tick(1, rules.clone(), 1000);
+    let mut new = GroupWorld::at_tick(2, rules, 1000);
+    spawn_at(&mut old, 7, 10.0, 10.0, true);
+    old.step(1001);
+    release(&mut old, 7, 2);
+    let (_, handoff) = old.take_releases(1001).pop().unwrap();
+    for group in [&mut old, &mut new] {
+        group.command(GroupCommand {
+            term: 0,
+            to: None,
+            kind: GroupCommandKind::Leave { id: 7 },
+        });
+    }
+    new.receive(handoff.clone());
+    new.receive(handoff);
+    assert!(new.entity(7).is_none());
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            (1, Lifecycle::Spawn),
+            (1, Lifecycle::Join),
+            (2, Lifecycle::Leave),
+            (2, Lifecycle::Despawn)
+        ],
+    );
+}
+
+#[test]
+fn a_disconnect_that_arrives_before_resume_runs_both_and_fences_pending_input() {
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut rules = crate::test_game::world();
+    rules.on_lifecycle({
+        let observed = observed.clone();
+        move |me, event| {
+            observed.lock().unwrap().push(event);
+            if event == Lifecycle::Disconnect {
+                me.get_mut::<Walker>().unwrap().dir = (0.0, 0.0);
+            }
+        }
+    });
+    let mut w = GroupWorld::at_tick(1, rules.build(), 1000);
+    spawn_at(&mut w, 1, 10.0, 10.0, true);
+    w.receive(input(1, (2 << 32) | 5, 1.0, 0.0, 1002, 0));
+    let session = |connected| {
+        let mut env =
+            worldmesh_core::views::player_session(1, 2, PlayerArrival::Resumed, connected);
+        env.from.tick = 1000;
+        env.ack = Some(AckTo::Gateway(77));
+        env
+    };
+    w.receive(session(false));
+    w.step(1001);
+    w.receive(session(true)); // the first resume packet was lost
+    w.receive(session(false)); // the first disconnect confirmation was lost
+    w.step(1002);
+    assert_eq!(x(&w, 1), 10.0);
+    assert_eq!(
+        *observed.lock().unwrap(),
+        [
+            Lifecycle::Spawn,
+            Lifecycle::Join,
+            Lifecycle::Resume,
+            Lifecycle::Disconnect
+        ],
+    );
+}
+
+#[test]
+fn a_saved_player_attaching_before_the_load_finishes_still_joins_once() {
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut rules = crate::test_game::world();
+    rules.on_lifecycle({
+        let observed = observed.clone();
+        move |_, event| observed.lock().unwrap().push(event)
+    });
+    let mut w = GroupWorld::at_tick(1, rules.build(), 1000);
+    let mut attach = worldmesh_core::views::player_session(1, 1, PlayerArrival::Restored, true);
+    attach.from.tick = 1000;
+    attach.ack = Some(AckTo::Gateway(77));
+    w.receive(attach.clone());
+    w.step(1001);
+    assert!(
+        w.take_acks().is_empty(),
+        "the group cannot confirm before load"
+    );
+    w.restore(
+        vec![SavedEntity {
+            id: 1,
+            kind: "unit".into(),
+            x: 10.0,
+            y: 10.0,
+            tick: 1002,
+            components: BTreeMap::new(),
+            character: Some(worldmesh_store::Character {
+                account: "ada".into(),
+                started_ms: 1000,
+            }),
+        }],
+        1002,
+    );
+    w.receive(attach.clone());
+    w.step(1003);
+    w.receive(attach);
+    w.step(1004);
+    assert_eq!(*observed.lock().unwrap(), [Lifecycle::Join]);
+}
+
+#[test]
 fn commands_for_another_group_are_ignored() {
     let mut w = world(1);
     let n = NewEntity {

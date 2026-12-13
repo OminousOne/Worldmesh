@@ -34,6 +34,7 @@ worldmesh::run(world).await
 | `event::<E>()` | An event type |
 | `system(stage, f)` | `Fn(&mut Me)`, for every entity, every tick |
 | `system_for::<T>(stage, f)` | The same, only for entities with a `T` |
+| `on_lifecycle(f)` | Entity and player lifecycle changes, handled on the owning Server Entity Group by `Fn(&mut Me, Lifecycle)` |
 | `kind(name, bundle)` | A kind of entity and its starting components. Calling it again with the same name adds to it. |
 | `saved(name)` | Saves entities of this kind when the world runs with a store, so they come back after a restart. Players' entities too, though they wait to be claimed instead of being placed. See [Saving and loading](/Worldmesh/concepts/saving/). |
 | `connect(f)` | Who may connect, and who they are: `Fn(&Connect) -> Result<Account, String>`. Optional; without it everyone is let in. |
@@ -80,7 +81,35 @@ An account is more than a name for a connection: it gives the player a session, 
 - **If nobody comes back**, the entity leaves when the grace period expires. If its kind is [saved](/Worldmesh/concepts/saving/#players), the next connection restores the last checkpoint under a new entity ID.
 - **Players without an account** (a world with no `connect` function) have no session and leave as soon as their socket closes, whatever `--leave-after-ms` says.
 
-**The last input stays in force.** Nothing tells your game that a player went away, so an entity that was walking keeps walking. Hooks for that are [issue #20](https://github.com/OminousOne/Worldmesh/issues/20).
+The game controls what happens to held movement and other state when a socket closes. Use the `Disconnect` hook to clear the input state your systems keep in components. Inputs queued by that connection stop applying once the hook runs.
+
+## Lifecycle hooks
+
+Register `world.on_lifecycle` from a plugin. Every handler receives the affected entity as `&mut Me` and runs in registration order on the Server Entity Group that owns it. Handlers can change components, send actions, and emit events.
+
+| `Lifecycle` | When it runs |
+| --- | --- |
+| `Spawn` | A new entity is placed, before its first systems tick. A freshly created player gets `Spawn` before `Join`. |
+| `Join` | A player entity is created or a named player claims a saved character. The gateway's `World::join` spawn function only runs for a fresh character. |
+| `Disconnect` | A named player's socket closes and the entity stays through the grace period. |
+| `Resume` | A connection takes over a live named player entity, including when it replaces a socket that's still open. |
+| `Handoff { from }` | An entity arrives at the receiving group during a live handoff. `from` is the previous group and `me.group()` is the receiving group. |
+| `Leave` | A player leaves the simulation. For a named session this happens after grace expires, and for an anonymous connection it happens on disconnect. |
+| `Despawn` | The entity is being removed by `me.despawn()` or leaving the world. A session's `Leave` runs first. |
+
+```rust
+use worldmesh::Lifecycle;
+
+world.on_lifecycle(|me, event| {
+    if event == Lifecycle::Disconnect {
+        if let Some(movement) = me.get_mut::<Movement>() {
+            movement.direction = (0.0, 0.0);
+        }
+    }
+});
+```
+
+Loading an existing entity from a restart or a group recovery skips the spawn and handoff hooks. Claiming a saved player in a new session still triggers `Join`. Live handoffs carry the session's delivery history, so retrying the same notification does not run its hook twice. Work the group loses in a crash follows the same checkpoint rules as other simulation changes.
 
 ## `Plugin`
 

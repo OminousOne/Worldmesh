@@ -248,6 +248,7 @@ fn stable_pick(current: &[u32], live: &[u32], n: u32) -> Vec<u32> {
 struct LiveGroup {
     seen: Instant,
     entities: Vec<(EntityId, f32, f32)>,
+    departures: BTreeSet<EntityId>,
 }
 
 struct Move {
@@ -843,6 +844,7 @@ impl Orchestrator {
             LiveGroup {
                 seen: now,
                 entities: hb.entities,
+                departures: hb.departures.into_iter().collect(),
             },
         );
     }
@@ -1191,8 +1193,8 @@ impl Orchestrator {
             .chain(self.pending_loads.values().map(|load| load.group))
             .collect();
         let mut stops: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        for &g in self.groups.keys() {
-            if in_use.contains(&g) || busy.contains(&g) {
+        for (&g, group) in &self.groups {
+            if in_use.contains(&g) || busy.contains(&g) || !group.departures.is_empty() {
                 self.idle_since.remove(&g);
                 continue;
             }

@@ -41,7 +41,9 @@ fn a_sword_hit_lands_on_the_next_tick_in_another_group() {
 | `join_as(player, account)`, `join_in_as(group, player, account)` | The same, as an account: what the world's `connect` function would have returned |
 | `connect(&connect)` | Runs the world's `connect` function on its own: does it let this token in, and as whom |
 | `spawn_in(group, Spawn::new(kind, x, y))` | An entity no player controls. Returns its id. |
-| `leave(player)` | A player disconnects |
+| `disconnect(player)` | Closes the socket. Named players stay in the world and receive `Disconnect`. Anonymous players leave immediately. |
+| `resume(player)` | Takes over a live named player's entity and delivers `Resume`. |
+| `leave(player)` | Ends the session and removes its entity through the `Leave` and `Despawn` hooks. |
 | `input(player, sub, input)` | An input for sub-step `sub` of the next tick |
 | `input_at(player, tick, sub, input)` | An input for any tick |
 | `command(player, command)` | A command, handled on the next step. Panics if its type isn't registered as a command. |
@@ -81,6 +83,32 @@ Entities your game spawns with `me.spawn` get ids from 2³¹ up and stay in the 
 - **The client's JSON**: `w.rules().command_from_json("use", json)` proves the gateway reads what your client sends, under the name it sends it.
 
 The medieval example's `tests.rs` does all of these.
+
+## Testing lifecycle hooks
+
+Register your hooks with [`world.on_lifecycle`](/Worldmesh/reference/world/#lifecycle-hooks). Use `join_as` to create a named player and step the world after each socket change. Call `leave` to expire the session at a known point in your test.
+
+```rust
+let mut w = TestWorld::new(my_world(), 2, 2);
+let ada = w.join_as(1, "ada");
+w.disconnect(ada);
+w.step();
+assert!(w.entity(ada).is_some());
+
+w.hand_off(ada, 2);
+w.step();
+w.resume(ada);
+w.step();
+assert_eq!(w.group_of(ada), Some(2));
+
+w.disconnect(ada);
+w.step();
+w.leave(ada);
+w.step();
+assert!(w.entity(ada).is_none());
+```
+
+Assert on the components or events your handlers change at each step. With `lose(pct)`, step until the session notification is confirmed before checking the result.
 
 ## Saving and restarting
 

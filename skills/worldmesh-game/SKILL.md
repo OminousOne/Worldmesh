@@ -89,7 +89,7 @@ Components and messages derive `Component` / `Message` plus `Serialize, Deserial
 ## Rules (follow all of them)
 
 1. Worldmesh is only the networking. Every game feature (even walking) is a component plus a system or handler in your plugin.
-2. Game code runs in systems and command/action handlers through `me`, and in transaction handlers through a working copy of a participant. Every callback changes only the entity it runs for. Plugins are shared and read-only. Put per-entity values in components.
+2. Game code runs in systems, command and action handlers, and `world.on_lifecycle` handlers through `me`. Transaction handlers get a working copy of a participant. Every callback changes only the entity it runs for. Plugins are shared and read-only. Put per-entity values in components.
 3. Send an action for an independent change to another entity. Use `me.send_reliable` if it must land and `me.send` if the next tick replaces it. Use `me.transaction(&[other_ids], proposal)` for changes that must commit together. Register one `world.transaction` handler for the proposal type. It edits each participant’s existing components and returns whether it accepts. Register `world.transaction_result` to observe commit or abort on the proposer. Transactions need saved kinds and a shared Postgres store. Test them with `TestWorld::save_to`.
 4. Actions land on the next tick, wherever the target is, even mid-handoff, and are never applied twice. `send_reliable` is resent by Worldmesh until confirmed (a resent one lands late; judge it by `from.from.tick`). Don't add your own retries, acks or delays.
 5. Split abilities in two: the user's side (command handler or system: alive, cooldown, a point in reach) sends; the target's side (action handler) checks and applies.
@@ -102,6 +102,8 @@ Components and messages derive `Component` / `Message` plus `Serialize, Deserial
 12. For saved kinds, keep old saved data loadable: a new component field needs `#[serde(default)]`; renaming a component type keeps the old name with `#[worldmesh(name = "old_name")]`. A component added to a kind comes from its defaults; a removed one is dropped with a warning. Don't model state as "a default component removed at runtime": on load it comes back from the defaults, so use a marker component or a value.
 
 ## Testing (do this before running servers)
+
+Use `world.on_lifecycle(|me, event| ...)` for `Lifecycle::Spawn`, `Despawn`, `Handoff { from }`, `Join`, `Disconnect`, `Resume`, and `Leave`. Clear held movement on `Disconnect` if the character should stop. A final `Leave` runs before `Despawn` and any final checkpoint for a saved player. With `TestWorld`, use `join_as`, `disconnect`, and `resume`, step after each, and call `leave` for final expiry.
 
 ```rust
 use worldmesh::testing::TestWorld;

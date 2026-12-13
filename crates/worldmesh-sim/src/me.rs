@@ -18,7 +18,7 @@ use worldmesh_core::protocol::{
 
 use crate::component::{Component, Message, Wire};
 use crate::entity::{Entity, Meta, Record, Spawn};
-use crate::world::{Category, Rules};
+use crate::world::{Category, Lifecycle, Rules};
 
 /// Who an action goes to.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -212,6 +212,15 @@ impl std::ops::DerefMut for Me<'_> {
 }
 
 impl<'a> Me<'a> {
+    pub(crate) fn lifecycle(&mut self, event: Lifecycle) {
+        for handler in &self.rules.lifecycle {
+            if self.despawned() && event != Lifecycle::Despawn && event != Lifecycle::Leave {
+                break;
+            }
+            handler(self, event);
+        }
+    }
+
     /// Propose an exchange between this entity and one to fifteen distinct others. Every
     /// participant must be of a saved kind and accept through [`crate::World::transaction`].
     /// Success here means the proposal was queued. Use [`crate::World::transaction_result`]

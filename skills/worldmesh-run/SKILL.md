@@ -38,6 +38,8 @@ NATS: one server, or a cluster of any size for more traffic and connections. Giv
 
 Gateways: run as many as you need behind a load balancer (no configuration; each picks its own id, player ids come from the orchestrator). A stopped gateway's players are removed after 3 s and can reconnect to any other.
 
+Named connections can resume through any healthy gateway during the grace period. After normal expiry, a saved player receives a final checkpoint from the owning group before the next connection claims the character. The game can observe these transitions with `world.on_lifecycle`.
+
 Groups and cells: manual for now, from the debug panel (Groups +/-, Spatial Layer Cells +/-, or type a number), which sends `{"t":"debug","set_groups":N}` / `set_spatial` to a gateway started with `--allow-debug`. More groups re-split entities (handed off live); more cells re-split the map (nothing handed off; capped by running cell processes). Watch each group's and cell's `load_pct` (share of each tick spent working) in the metrics (M): add groups or cells past about 50%.
 
 Run standby orchestrators on the same NATS bus and `STORE_URL`. The Postgres leadership lock keeps one active. For a rolling restart, start replacement capacity and send `SIGTERM` one process at a time. Group hosts hand off entities and finish outstanding work. Spatial Layer Cells finish forwarding after reassignment. Gateways stop accepting new sockets and wait for existing sockets and reconnect grace periods to finish.
