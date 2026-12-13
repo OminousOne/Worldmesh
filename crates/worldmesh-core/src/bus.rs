@@ -408,6 +408,7 @@ mod tests {
             to: Some(3),
             kind: GroupCommandKind::Leave { id: 4 },
         });
+        round_trip(&PlayerLeave { id: 4 });
         round_trip(&GroupCommand {
             term: 0,
             to: None,

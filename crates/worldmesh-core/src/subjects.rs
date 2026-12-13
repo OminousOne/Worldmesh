@@ -3,8 +3,10 @@
 
 use crate::protocol::{EntityId, GroupId};
 
-/// Group, group process or Spatial Layer Cell -> orchestrator: "I'm alive (and here's what I hold)".
+/// Server Entity Groups and group processes -> orchestrator: presence and group contents.
 pub const HEARTBEATS: &str = "control.heartbeat";
+/// Spatial Layer Cells -> orchestrator: presence and drain state.
+pub const SPATIAL_HEARTBEATS: &str = "control.spatial_heartbeat";
 /// Orchestrator -> everyone: which groups and cells are in use, and who owns which chunk.
 pub const ASSIGNMENTS: &str = "control.assignments";
 /// Gateway -> orchestrator: debug panel commands.
@@ -30,8 +32,10 @@ pub fn session_replies_subject(gateway: u32) -> String {
     format!("control.sessions.{gateway}")
 }
 
-/// Orchestrator or gateway -> groups: spawn, release, leave.
+/// Orchestrator -> groups: spawn, release, load or remove an abandoned player.
 pub const GROUP_COMMANDS: &str = "control.groups";
+/// Gateways -> groups and orchestrator: a player session has ended.
+pub const PLAYER_LEAVES: &str = "control.leaves";
 /// Orchestrator -> group processes: start or stop groups (a process can run any number).
 pub const HOST_COMMANDS: &str = "control.hosts";
 /// Every server process -> gateways: CPU, memory and traffic, once a second.

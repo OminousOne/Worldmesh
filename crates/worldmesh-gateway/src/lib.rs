@@ -45,8 +45,8 @@ use tracing::{debug, info, warn};
 use crate::snapshot::Encoder;
 use worldmesh_core::config::WorldConfig;
 use worldmesh_core::protocol::{
-    AckTo, Acks, Address, Assignment, ClientMsg, DebugCommand, DebugReport, EntityId, GroupCommand,
-    GroupCommandKind, JoinRequest, Kind, PlayerArrival, PlayerIdRequest, PlayerIds, ProcessStats,
+    AckTo, Acks, Address, Assignment, ClientMsg, DebugCommand, DebugReport, EntityId,
+    JoinRequest, Kind, PlayerArrival, PlayerIdRequest, PlayerIds, PlayerLeave, ProcessStats,
     SessionChange, SessionOwner, SessionReply, SessionRequest, SessionResult, SessionStart,
     SenseDebug, ServerMsg, SnapshotEntity, SpatialViews, StreamKind, StreamMsg, ViewEntity, Viewer,
     Viewers, WireEvent,
@@ -54,8 +54,8 @@ use worldmesh_core::protocol::{
 use worldmesh_core::reliable::{Target, Unconfirmed};
 use worldmesh_core::subjects::{
     entity_subject, gateway_acks_subject, gateway_ids_subject, gateway_views_subject,
-    random_gateway_id, ASSIGNMENTS, DEBUG_COMMANDS, DEBUG_REPORTS, GROUP_COMMANDS, JOINS,
-    session_replies_subject, PLAYER_IDS, SESSIONS, STATS, VIEWERS,
+    random_gateway_id, ASSIGNMENTS, DEBUG_COMMANDS, DEBUG_REPORTS, JOINS,
+    session_replies_subject, PLAYER_IDS, PLAYER_LEAVES, SESSIONS, STATS, VIEWERS,
 };
 use worldmesh_sim::world::{Account, Connect, Player, Rules};
 pub mod snapshot;
@@ -905,12 +905,7 @@ async fn leave(nats: &async_nats::Client, sure: &Arc<Mutex<Unconfirmed>>, id: En
     sure.lock()
         .unwrap()
         .retain(|env| env.to != Address::Entity { id });
-    let leave = GroupCommand {
-        term: 0,
-        to: None,
-        kind: GroupCommandKind::Leave { id },
-    };
-    bus::publish(nats, GROUP_COMMANDS.to_string(), &leave).await;
+    bus::publish(nats, PLAYER_LEAVES.to_owned(), &PlayerLeave { id }).await;
 }
 
 /// Tell a connection the world turned away why, then close it. No player id is taken and no

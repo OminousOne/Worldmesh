@@ -32,6 +32,10 @@ Players connect to `ws://host:8080/ws`; `GET /health` answers `ok`. `examples/me
 
 Logging: `RUST_LOG` (default `info`; `worldmesh=debug` for per-tick detail).
 
+## Secure the bus
+
+Use `examples/nats/secure.conf` for a private TLS listener with permissions for orchestrator, group, spatial, and gateway. Give each role its matching `NATS_USER` and `NATS_PASSWORD`, or a `.creds` file through `NATS_CREDENTIALS_FILE`. Set `NATS_REQUIRE_TLS=true` and give each process `NATS_CA_FILE` when the server has a private CA. With TLS, list every failover endpoint in `NATS_URL`. For clusters, configure TLS on the cluster routes too. Docs: `/guides/deployment/#secure-the-bus`.
+
 ## Scaling
 
 NATS: one server, or a cluster of any size for more traffic and connections. Give every process the cluster's addresses, comma-separated, in `NATS_URL` (`nats://n1:4222,nats://n2:4222`): each connects to one at random and moves to another if it stops. Messages only travel to servers with a subscriber.

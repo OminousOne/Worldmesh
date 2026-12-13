@@ -53,16 +53,21 @@ async fn main() -> anyhow::Result<()> {
 ## Command line
 
 ```text
-my-game [--nats-url URL] [--tick-hz N] [--store URL] [--save-every-ms MS] <ROLE> [OPTIONS]
+my-game [GLOBAL OPTIONS] <ROLE> [ROLE OPTIONS]
 ```
 
-Every option can also be set with the environment variable under it. The options before the role are the same for every process in a world.
+Every option can also be set with the environment variable under it. Put global options before the role. Use a common tick rate and bus for the world, with NATS credentials for each role.
 
 <div class="wm-aligned">
 
 | Option | What it sets |
 | --- | --- |
-| `--nats-url` <br /> `NATS_URL` | The bus. For a NATS cluster, list its servers, separated by commas. Default `nats://127.0.0.1:4222`. |
+| `--nats-url` <br /> `NATS_URL` | The bus. List cluster servers separated by commas, and supply credentials separately. Default `nats://127.0.0.1:4222`. |
+| `--nats-user` <br /> `NATS_USER` | Username for this process's NATS role. Supply it with `NATS_PASSWORD`. |
+| `--nats-password` <br /> `NATS_PASSWORD` | Password for that user. Inject it through the environment for deployments. |
+| `--nats-credentials-file` <br /> `NATS_CREDENTIALS_FILE` | Path to a NATS `.creds` file for JWT and NKey authentication. Use this or the username and password pair. |
+| `--nats-require-tls` <br /> `NATS_REQUIRE_TLS` | Require TLS on every NATS connection. A `tls://` or `wss://` address also enables this for the server list. |
+| `--nats-ca-file` <br /> `NATS_CA_FILE` | Trust additional CA certificates in a PEM file and require TLS. Use a host name or IP covered by the server's certificate. |
 | `--tick-hz` <br /> `TICK_HZ` | Ticks per second, the same in every process. Default `10`. |
 | `--store` <br /> `STORE_URL` | Where saved entities are kept: `postgres://user:password@host/database`. Groups save to it and the orchestrator loads from it when the world starts; the other roles ignore it. None by default: nothing is saved. See [Saving and loading](/Worldmesh/concepts/saving/). |
 | `--save-every-ms` <br /> `SAVE_EVERY_MS` | How often each saved entity is checked, and written if it changed. Default `10000`. |
@@ -104,6 +109,8 @@ All four limits take positive integers. Input limits use the tick when the gatew
 The gateway logs oversized frames or messages and closes the socket with WebSocket code 1009. It drops messages over a rate limit, logs the start of a burst, and closes the socket with code 1008 on the eighth drop in five seconds. Named players can resume through the usual [session grace period](/Worldmesh/reference/world/#sessions) with a fresh connection budget.
 
 </div>
+
+TLS connections use the explicit addresses in `NATS_URL` for initial connections and failover. List every server the process may connect to. See the [secured deployment example](/Worldmesh/guides/deployment/#secure-the-bus).
 
 ## Limits
 

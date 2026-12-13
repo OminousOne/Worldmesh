@@ -33,13 +33,13 @@ use tracing::{info, warn};
 use worldmesh_core::config::{partition, WorldConfig};
 use worldmesh_core::protocol::{
     Assignment, DebugCommand, EntityId, GroupCommand, GroupCommandKind, GroupId, Heartbeat,
-    HostCommand, JoinRequest, NewEntity, PlayerIdRequest, PlayerIds, SpawnReceipt, SpawnRequest,
+    HostCommand, JoinRequest, NewEntity, PlayerIdRequest, PlayerIds, PlayerLeave, SpawnReceipt, SpawnRequest,
     SPAWNED_ID_START,
 };
 use worldmesh_core::shutdown::Shutdown;
 use worldmesh_core::subjects::{
     gateway_ids_subject, random_process_id, spawn_receipt_subject, ASSIGNMENTS, DEBUG_COMMANDS,
-    GROUP_COMMANDS, HEARTBEATS, HOST_COMMANDS, JOINS, PLAYER_IDS, SPAWNS,
+    GROUP_COMMANDS, HEARTBEATS, HOST_COMMANDS, JOINS, PLAYER_IDS, PLAYER_LEAVES, SPATIAL_HEARTBEATS, SPAWNS,
 };
 use worldmesh_core::{bus, stats, time};
 use worldmesh_store::{ControlLease, Store};
@@ -1334,7 +1334,8 @@ async fn run_leader(
     lease: Option<Box<dyn ControlLease>>,
     shutdown: &mut Shutdown,
 ) -> Result<()> {
-    let mut heartbeats = bus::subscribe::<Heartbeat>(&nats, HEARTBEATS).await?;
+    let mut group_heartbeats = bus::subscribe::<Heartbeat>(&nats, HEARTBEATS).await?;
+    let mut spatial_heartbeats = bus::subscribe::<Heartbeat>(&nats, SPATIAL_HEARTBEATS).await?;
     let mut debug = bus::subscribe::<DebugCommand>(&nats, DEBUG_COMMANDS).await?;
     let mut joins = bus::subscribe::<JoinRequest>(&nats, JOINS).await?;
     let mut sessions = bus::subscribe::<worldmesh_core::protocol::SessionRequest>(
@@ -1342,7 +1343,7 @@ async fn run_leader(
         worldmesh_core::subjects::SESSIONS,
     )
     .await?;
-    let mut group_commands = bus::subscribe::<GroupCommand>(&nats, GROUP_COMMANDS).await?;
+    let mut leaves = bus::subscribe::<PlayerLeave>(&nats, PLAYER_LEAVES).await?;
     let mut spawns = bus::subscribe::<SpawnRequest>(&nats, SPAWNS).await?;
     let mut id_requests = bus::subscribe::<PlayerIdRequest>(&nats, PLAYER_IDS).await?;
     let mut o = Orchestrator {
@@ -1427,7 +1428,15 @@ async fn run_leader(
                 nats.flush().await?;
                 return Ok(());
             }
-            Some(hb) = heartbeats.recv() => o.heartbeat(hb),
+            Some(hb) = group_heartbeats.recv() => {
+                if matches!(hb.role.as_str(), "group" | "host") {
+                    o.heartbeat(hb);
+                }
+            }
+            Some(mut hb) = spatial_heartbeats.recv() => {
+                hb.role = "spatial".into();
+                o.heartbeat(hb);
+            }
             Some(join) = joins.recv() => o.join(join),
             Some(request) = sessions.recv() => {
                 let grace = if o.term > 1 { TAKEOVER_GRACE } else { ID_GRACE };
@@ -1435,11 +1444,7 @@ async fn run_leader(
                     o.session_request(request).await?;
                 }
             },
-            Some(cmd) = group_commands.recv() => {
-                if let GroupCommandKind::Leave { id } = cmd.kind {
-                    o.player_left(id);
-                }
-            }
+            Some(leave) = leaves.recv() => o.player_left(leave.id),
             Some(request) = spawns.recv() => {
                 if started.elapsed() >= TAKEOVER_GRACE || o.term == 0 {
                     o.spawn(request).await?;

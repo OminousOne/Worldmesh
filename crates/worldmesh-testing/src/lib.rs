@@ -25,7 +25,7 @@ use serde::Serialize;
 use worldmesh_core::config::{partition, WorldConfig};
 use worldmesh_core::protocol::{
     AckTo, Acks, Assignment, EntityId, Envelope, GroupCommand, GroupCommandKind, GroupId, Kind,
-    NewEntity, PlayerArrival, SpatialViews, Viewer, Viewers, WireEvent, SPAWNED_ID_START,
+    NewEntity, PlayerArrival, PlayerLeave, SpatialViews, Viewer, Viewers, WireEvent, SPAWNED_ID_START,
 };
 use worldmesh_core::reliable::{Target, Unconfirmed};
 use worldmesh_core::subjects::{BROADCAST, SPATIAL_ID_BIT};
@@ -453,11 +453,7 @@ impl TestWorld {
         self.viewers.remove(&player);
         self.named.remove(&player);
         for g in self.groups.values_mut() {
-            g.command(GroupCommand {
-                term: 0,
-                to: None,
-                kind: GroupCommandKind::Leave { id: player },
-            });
+            g.command(PlayerLeave { id: player }.into());
         }
     }
 

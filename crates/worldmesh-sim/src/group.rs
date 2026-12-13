@@ -39,14 +39,14 @@ use worldmesh_core::config::WorldConfig;
 use worldmesh_core::protocol::{
     AckTo, Acks, Address, Assignment, BusKind, BusMsg, DebugReport, EntityId, Envelope, EventAt,
     Facts, GroupCommand, GroupCommandKind, GroupId, GroupReport, Heartbeat, HostCommand, Kind,
-    NewEntity, PlayerArrival, ProcessStats, Reported, Seen, SenseAnswers, SenseQuery, SpawnReceipt,
+    NewEntity, PlayerArrival, PlayerLeave, ProcessStats, Reported, Seen, SenseAnswers, SenseQuery, SpawnReceipt,
     SpawnRequest, StreamKind, StreamMsg,
 };
 use worldmesh_core::reliable::{too_old, Handled, Target, Unconfirmed};
 use worldmesh_core::subjects::{
     entity_subject, group_acks_subject, group_inbox_subject, group_senses_subject,
     random_process_id, spatial_inbox_subject, spatial_reports_subject, spawn_receipt_subject,
-    ASSIGNMENTS, BROADCAST, DEBUG_REPORTS, GROUP_COMMANDS, HEARTBEATS, HOST_COMMANDS, SPAWNS,
+    ASSIGNMENTS, BROADCAST, DEBUG_REPORTS, GROUP_COMMANDS, HEARTBEATS, HOST_COMMANDS, PLAYER_LEAVES, SPAWNS,
     STATS,
 };
 use worldmesh_core::shutdown::Shutdown;
@@ -1982,6 +1982,7 @@ pub async fn run(
 
     let mut assignments = bus::subscribe::<Assignment>(&nats, ASSIGNMENTS).await?;
     let mut commands = bus::subscribe_timed::<GroupCommand>(&nats, GROUP_COMMANDS).await?;
+    let mut leaves = bus::subscribe_timed::<PlayerLeave>(&nats, PLAYER_LEAVES).await?;
     let mut hosts = bus::subscribe::<HostCommand>(&nats, HOST_COMMANDS).await?;
     stats::spawn_reporter(nats.clone(), "group-host", host_id);
     info!(
@@ -2077,6 +2078,11 @@ pub async fn run(
         while let Ok((at, cmd)) = commands.try_recv() {
             for r in runners.values_mut() {
                 r.command(at, cmd.clone());
+            }
+        }
+        while let Ok((at, leave)) = leaves.try_recv() {
+            for r in runners.values_mut() {
+                r.command(at, leave.into());
             }
         }
 

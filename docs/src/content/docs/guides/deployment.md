@@ -14,7 +14,7 @@ A world is NATS plus four kinds of process, all from your game's one binary, and
 | Gateways | Any number, down to one per player | Each holds its players' WebSockets. Put them behind a load balancer. |
 | Postgres | 1 database per world, if it saves | Groups and the orchestrator connect to it. See [Saving](#saving). |
 
-Group processes, cells and gateways pick their own ids, so you can run any number of identical containers with no configuration. Every process needs the same `NATS_URL` and `TICK_HZ`.
+Group processes, cells and gateways pick their own ids, so you can run any number of copies of each role. Every process needs the same world bus and `TICK_HZ`. The commands below use a local development bus.
 
 ```sh
 export NATS_URL=nats://nats:4222 TICK_HZ=10
@@ -26,6 +26,33 @@ my-game gateway --listen 0.0.0.0:8080 --nats-monitor nats:8222
 
 `examples/medieval/docker-compose.yml` is a complete setup to start from, and `examples/medieval/Dockerfile` builds one image for every role. Every option is in [Configuration and CLI](/Worldmesh/reference/configuration/).
 
+## Secure the bus
+
+The [example NATS policy](https://github.com/OminousOne/Worldmesh/blob/main/examples/nats/secure.conf) uses TLS and a separate user for each Worldmesh role. NATS enforces the publish and subscribe lists on the server. The orchestrator publishes group administration commands, and gateways publish player departures on their own subject. The policy grants access at the role level, so instances within a role share its subject permissions. [NATS authorization](https://docs.nats.io/learn/security/authorization)
+
+Put the server certificate chain and private key where NATS can read them. Choose a private listener and inject the four password values named in the policy through the server's environment. NATS accepts bcrypt hashes for those server values. Each role receives its matching password from its secret store. For a world on one host, use `WORLDMESH_NATS_HOST=127.0.0.1`. Use the server's private interface address when the roles run on other hosts. [NATS authentication](https://docs.nats.io/learn/security/authentication-basics)
+
+```sh
+export WORLDMESH_NATS_HOST=127.0.0.1
+export WORLDMESH_NATS_CERT_FILE=/etc/nats/tls/server.pem
+export WORLDMESH_NATS_KEY_FILE=/etc/nats/tls/server-key.pem
+nats-server -c examples/nats/secure.conf
+```
+
+In each game service, choose an address covered by the certificate and set the matching user and password. The shell example uses a private CA, a certificate valid for `localhost`, and the four plaintext passwords already injected in the shell. [NATS TLS](https://docs.nats.io/learn/security/encryption)
+
+```sh
+export NATS_URL=tls://localhost:4222 NATS_REQUIRE_TLS=true
+export NATS_CA_FILE=/etc/worldmesh/tls/ca.pem
+
+NATS_USER=worldmesh-orchestrator NATS_PASSWORD="$WORLDMESH_NATS_ORCHESTRATOR_PASSWORD" my-game orchestrator
+NATS_USER=worldmesh-group NATS_PASSWORD="$WORLDMESH_NATS_GROUP_PASSWORD" my-game group
+NATS_USER=worldmesh-spatial NATS_PASSWORD="$WORLDMESH_NATS_SPATIAL_PASSWORD" my-game spatial
+NATS_USER=worldmesh-gateway NATS_PASSWORD="$WORLDMESH_NATS_GATEWAY_PASSWORD" my-game gateway
+```
+
+With NATS JWT credentials, give each role its own `.creds` file through `NATS_CREDENTIALS_FILE` and apply the same subject permissions to those users. Use the same Worldmesh build for all four roles when moving to the secured policy so their control subjects match. [NATS authentication](https://docs.nats.io/learn/security/authentication-basics)
+
 ## Scaling the bus
 
 The bus scales horizontally. Run NATS as a [cluster](https://docs.nats.io/running-a-nats-service/configuration/clustering) of as many servers as you need, and give every process the cluster's addresses:
@@ -34,12 +61,14 @@ The bus scales horizontally. Run NATS as a [cluster](https://docs.nats.io/runnin
 export NATS_URL=nats://nats-1:4222,nats://nats-2:4222,nats://nats-3:4222
 ```
 
-- **Processes spread out.** Each connects to one of the listed servers at random, and learns the rest of the cluster from it.
+- **Processes spread out.** Each connects to one of the listed servers at random. Without a client TLS requirement the client can also learn more server addresses from NATS. For a secured cluster, list each eligible client endpoint in `NATS_URL`.
 - **A server can stop.** Its processes move to another server and carry on. We test this by stopping one of three servers mid-game: every process moves over and the game carries on.
 - **Traffic is split by subject.** Almost everything Worldmesh sends is addressed to one process: one entity, one group, one cell or one gateway. NATS carries each message only to the servers with a subscriber for it, so each server handles only its share.
 - **Regions.** For a world served from several places, NATS [superclusters](https://docs.nats.io/running-a-nats-service/configuration/gateways) join clusters, and send across only what the other side subscribes to.
 
 A few subjects reach every process of a role: assignments, where players are looking, and actions sent to everyone. They're small, or rare, or both.
+
+Configure TLS for the NATS cluster routes as well as the client listener when securing a cluster. NATS configures TLS separately for each connection type. [NATS TLS](https://docs.nats.io/learn/security/encryption)
 
 ## Orchestrator failover
 
@@ -95,4 +124,4 @@ The number to watch is each group's and cell's **load**: the share of each tick 
 
 A world without a [`connect` function](/Worldmesh/reference/world/#connections) lets in anyone who can reach a gateway. Write one before you put a gateway on the internet. The [gateway's size and rate limits](/Worldmesh/reference/configuration/#gateway) apply to each upgraded socket. If your game sends large messages or many inputs in a tick, set those limits for its traffic.
 
-NATS takes no credentials yet, so anything that reaches the bus can publish as any process ([#12](https://github.com/OminousOne/Worldmesh/issues/12)). Scaling is manual. The [issues](https://github.com/OminousOne/Worldmesh/issues) track what's next.
+Scaling is manual. The [issues](https://github.com/OminousOne/Worldmesh/issues) track what's next.

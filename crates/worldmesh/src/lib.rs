@@ -38,6 +38,7 @@
 //! See the guides at the repository's `docs/` site, and `examples/medieval` for a full game.
 
 pub mod cli;
+mod nats;
 
 pub use worldmesh_core::{bus, codec, config, protocol, stats, subjects, time, views};
 pub use worldmesh_gateway as gateway;
@@ -47,7 +48,7 @@ pub use worldmesh_spatial as spatial;
 pub use worldmesh_store as store;
 pub use worldmesh_testing as testing;
 
-pub use cli::{run, run_with, Cli, Role};
+pub use cli::{run, run_with, Cli, NatsOptions, Role};
 pub use config::{ViewShape, WorldConfig};
 pub use gateway::{GatewayLimits, GatewayOptions};
 pub use protocol::{EntityId, GroupId, SPAWNED_ID_START};

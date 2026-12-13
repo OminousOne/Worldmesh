@@ -32,7 +32,7 @@ use worldmesh_core::reliable::{too_old, Handled, Target, Unconfirmed};
 use worldmesh_core::subjects::{
     gateway_views_subject, group_inbox_subject, group_senses_subject, random_process_id,
     spatial_acks_subject, spatial_inbox_subject, spatial_reports_subject, ASSIGNMENTS,
-    DEBUG_REPORTS, HEARTBEATS, SPATIAL_ID_BIT, VIEWERS,
+    DEBUG_REPORTS, SPATIAL_HEARTBEATS, SPATIAL_ID_BIT, VIEWERS,
 };
 use worldmesh_core::shutdown::Shutdown;
 use worldmesh_core::{bus, stats, time};
@@ -570,7 +570,7 @@ pub async fn run(
         spatial = format!("{spatial_id:04x}"),
         "Spatial Layer Cell running"
     );
-    bus::publish(&nats, HEARTBEATS.to_string(), &world.heartbeat()).await;
+    bus::publish(&nats, SPATIAL_HEARTBEATS.to_owned(), &world.heartbeat()).await;
 
     // The next tick to collect reports for, and the one being collected (with when to stop
     // waiting). Aim at a tick number: messages wake this loop all the time, and "time until the
@@ -586,7 +586,7 @@ pub async fn run(
         {
             let mut departed = world.heartbeat();
             departed.departed = true;
-            bus::publish(&nats, HEARTBEATS.to_string(), &departed).await;
+            bus::publish(&nats, SPATIAL_HEARTBEATS.to_owned(), &departed).await;
             nats.flush().await?;
             info!(
                 spatial = format!("{spatial_id:04x}"),
@@ -615,7 +615,7 @@ pub async fn run(
                 signal?;
                 world.draining = true;
                 info!(spatial = format!("{spatial_id:04x}"), "draining Spatial Layer Cell");
-                bus::publish(&nats, HEARTBEATS.to_string(), &world.heartbeat()).await;
+                bus::publish(&nats, SPATIAL_HEARTBEATS.to_owned(), &world.heartbeat()).await;
                 if !world.active && world.owners.as_ref().is_some_and(|owners| owners.iter().any(|&id| id != 0)) {
                     reassigned_at = Some(Instant::now());
                 }
@@ -727,7 +727,7 @@ async fn finish_tick(nats: &async_nats::Client, world: &mut SpatialWorld, tick: 
     )
     .await;
     if tick.is_multiple_of(time::ticks_in(500)) {
-        bus::publish(nats, HEARTBEATS.to_string(), &world.heartbeat()).await;
+        bus::publish(nats, SPATIAL_HEARTBEATS.to_owned(), &world.heartbeat()).await;
     }
     stats::PLAYERS.store(world.entity_count() as u64, Relaxed);
     stats::record_tick(started.elapsed());

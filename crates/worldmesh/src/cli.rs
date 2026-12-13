@@ -13,8 +13,9 @@
 //! own ids. Options before the role (`--nats-url`, `--tick-hz`, `--store`, `--save-every-ms`)
 //! are the same for every process in a world.
 
-use std::sync::Arc;
+use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -22,6 +23,7 @@ use clap::{Parser, Subcommand};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+pub use crate::nats::NatsOptions;
 use worldmesh_core::protocol::GroupId;
 use worldmesh_core::time;
 use worldmesh_gateway::{GatewayLimits, GatewayOptions};
@@ -33,14 +35,17 @@ use {
 };
 
 /// The command line every Worldmesh process takes.
-#[derive(Debug, Clone, Parser)]
+#[derive(Clone, Parser)]
 #[command(about = "A Worldmesh world process")]
 pub struct Cli {
     /// NATS bus address. For a NATS cluster, list several, separated by commas: the process
     /// connects to one of them at random (spreading processes over the cluster), and moves to
     /// another if its server stops.
-    #[arg(long, env = "NATS_URL", default_value = "nats://127.0.0.1:4222")]
+    #[arg(long, env = "NATS_URL", default_value = "nats://127.0.0.1:4222", hide_env_values = true)]
     pub nats_url: String,
+
+    #[command(flatten)]
+    pub nats: NatsOptions,
 
     /// Simulation ticks per second. Every process in the world must use the same value.
     #[arg(long, env = "TICK_HZ", default_value_t = time::DEFAULT_TICK_HZ)]
@@ -59,6 +64,18 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub role: Role,
+}
+
+impl fmt::Debug for Cli {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cli")
+            .field("nats", &self.nats)
+            .field("tick_hz", &self.tick_hz)
+            .field("store", &self.store.as_ref().map(|_| "[redacted]"))
+            .field("save_every_ms", &self.save_every_ms)
+            .field("role", &self.role)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Which process to run.
@@ -134,7 +151,7 @@ pub async fn run_with(world: World, cli: Cli) -> Result<()> {
 
     let tick_ms = time::set_tick_hz(cli.tick_hz);
     info!(tick_hz = cli.tick_hz, tick_ms, "tick rate");
-    let nats = connect_with_retry(&cli.nats_url).await;
+    let nats = cli.nats.connect(&cli.nats_url).await?;
     // Checked (and frozen) the same way in every role, so a mistake shows up everywhere.
     let rules = world.build();
     let config = rules.config;
@@ -226,41 +243,17 @@ async fn open_store_with_retry(url: &str) -> Result<Arc<dyn worldmesh_store::Sto
 
 /// Connect to NATS, retrying every second: the bus may still be starting (docker compose
 /// doesn't wait for readiness). `url` may list several servers of a cluster, separated by
-/// commas; the client also learns the cluster's other servers from the one it reaches.
+/// commas. List each failover address when using TLS.
 pub async fn connect_with_retry(url: &str) -> async_nats::Client {
-    let servers = match parse_servers(url) {
-        Ok(servers) => servers,
-        Err(err) => {
-            warn!(url, %err, "can't read the NATS address; using it as it is");
-            vec![]
-        }
-    };
     loop {
-        let attempt = if servers.is_empty() {
-            async_nats::connect(url).await
-        } else {
-            async_nats::connect(servers.clone()).await
-        };
-        match attempt {
-            Ok(client) => {
-                info!(url, "connected to bus");
-                return client;
-            }
+        match NatsOptions::default().connect(url).await {
+            Ok(client) => return client,
             Err(err) => {
-                warn!(url, %err, "bus not reachable yet, retrying");
+                warn!(%err, "invalid NATS configuration, retrying");
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
     }
-}
-
-/// `nats://a:4222, nats://b:4222` as a list of servers.
-fn parse_servers(url: &str) -> Result<Vec<async_nats::ServerAddr>, String> {
-    url.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse().map_err(|e: std::io::Error| format!("{s}: {e}")))
-        .collect()
 }
 
 #[cfg(test)]
@@ -325,9 +318,49 @@ mod tests {
 
     #[test]
     fn a_nats_address_can_list_a_clusters_servers() {
-        assert_eq!(parse_servers("nats://127.0.0.1:4222").unwrap().len(), 1);
-        let servers = parse_servers("nats://a:4222, nats://b:4222,nats://c:4222").unwrap();
+        assert_eq!(
+            crate::nats::parse_servers("nats://127.0.0.1:4222")
+                .unwrap()
+                .len(),
+            1
+        );
+        let servers =
+            crate::nats::parse_servers("nats://a:4222, nats://b:4222,nats://c:4222").unwrap();
         let hosts: Vec<&str> = servers.iter().map(|s| s.host()).collect();
         assert_eq!(hosts, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn nats_cli_requires_complete_credentials_and_keeps_passwords_out_of_debug() {
+        let cli = Cli::try_parse_from([
+            "game",
+            "--nats-user",
+            "example",
+            "--nats-password",
+            "example-test-password",
+            "--nats-require-tls",
+            "--nats-ca-file",
+            "ca.pem",
+            "gateway",
+        ])
+        .unwrap();
+        assert!(cli.nats.nats_require_tls);
+        assert_eq!(
+            cli.nats.nats_ca_file.as_deref(),
+            Some(std::path::Path::new("ca.pem"))
+        );
+        assert!(!format!("{cli:?}").contains("example-test-password"));
+        assert!(Cli::try_parse_from(["game", "--nats-user", "example", "gateway"]).is_err());
+        assert!(Cli::try_parse_from([
+            "game",
+            "--nats-user",
+            "example",
+            "--nats-password",
+            "password",
+            "--nats-credentials-file",
+            "user.creds",
+            "gateway",
+        ])
+        .is_err());
     }
 }

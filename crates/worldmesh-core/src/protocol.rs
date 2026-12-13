@@ -502,7 +502,13 @@ pub struct SpawnReceipt {
     pub tick: u64,
 }
 
-/// Orchestrator or gateway -> groups, on one shared subject.
+/// The gateway holding this player's session ended it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlayerLeave {
+    pub id: EntityId,
+}
+
+/// Administrative commands from the orchestrator to groups.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupCommand {
     /// Only this group acts on it (None: every group).
@@ -511,6 +517,16 @@ pub struct GroupCommand {
     pub kind: GroupCommandKind,
     #[serde(default)]
     pub term: u64,
+}
+
+impl From<PlayerLeave> for GroupCommand {
+    fn from(leave: PlayerLeave) -> Self {
+        Self {
+            to: None,
+            kind: GroupCommandKind::Leave { id: leave.id },
+            term: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
