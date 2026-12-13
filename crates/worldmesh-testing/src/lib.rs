@@ -136,6 +136,9 @@ impl TestWorld {
             group_lag: Vec::new(),
             fake_loss: 0,
             retired_groups: Vec::new(),
+            draining_groups: Vec::new(),
+            draining_spatial: Vec::new(),
+            term: 0,
         };
         let groups = group_ids
             .iter()
@@ -372,6 +375,7 @@ impl TestWorld {
     fn place(&mut self, group: GroupId, entity: NewEntity) {
         let g = self.groups.get_mut(&group).expect("a group of this world");
         g.command(GroupCommand {
+            term: 0,
             to: Some(group),
             kind: GroupCommandKind::Spawn {
                 entities: vec![entity],
@@ -384,6 +388,7 @@ impl TestWorld {
         self.viewers.remove(&player);
         for g in self.groups.values_mut() {
             g.command(GroupCommand {
+                term: 0,
                 to: None,
                 kind: GroupCommandKind::Leave { id: player },
             });
@@ -452,6 +457,7 @@ impl TestWorld {
         if let Some(from) = self.group_of(id) {
             let g = self.groups.get_mut(&from).expect("listed");
             g.command(GroupCommand {
+                term: 0,
                 to: Some(from),
                 kind: GroupCommandKind::Release {
                     moves: vec![(id, to)],

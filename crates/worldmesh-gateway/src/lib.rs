@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -59,6 +59,7 @@ use worldmesh_core::subjects::{
 use worldmesh_sim::world::{Account, Connect, Player, Rules};
 pub mod snapshot;
 
+use worldmesh_core::shutdown::Shutdown;
 use worldmesh_core::views::{from_player, merge_view};
 use worldmesh_core::{bus, codec, stats, time};
 
@@ -310,6 +311,7 @@ impl Sessions {
 
 #[derive(Clone)]
 struct AppState {
+    drain: Arc<Drain>,
     nats: async_nats::Client,
     rules: Arc<Rules>,
     config: WorldConfig,
@@ -329,11 +331,35 @@ struct AppState {
 }
 
 /// A gateway process.
+#[derive(Default)]
+struct Drain {
+    started: AtomicBool,
+    working: AtomicUsize,
+}
+
+impl Drain {
+    fn track(self: &Arc<Self>) -> DrainGuard {
+        self.working.fetch_add(1, Ordering::SeqCst);
+        DrainGuard(self.clone())
+    }
+}
+
+struct DrainGuard(Arc<Drain>);
+
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        self.0.working.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub async fn run(
     nats: async_nats::Client,
     rules: Arc<Rules>,
     options: GatewayOptions,
 ) -> Result<()> {
+    let mut shutdown = Shutdown::listen()?;
+    let drain = Arc::new(Drain::default());
+    let mut tasks = tokio::task::JoinSet::new();
     let config = rules.config;
     let gateway_id = random_gateway_id();
     let (out, _) = broadcast::channel::<Bytes>(64);
@@ -347,7 +373,7 @@ pub async fn run(
         bus::subscribe::<SpatialViews>(&nats, &gateway_views_subject(gateway_id)).await?;
     {
         let (latest, arrived) = (latest.clone(), arrived.clone());
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             while let Some(v) = views.recv().await {
                 latest.lock().unwrap().insert(v.spatial, v);
                 arrived.notify_one();
@@ -361,7 +387,7 @@ pub async fn run(
     let mut ids_in = bus::subscribe::<PlayerIds>(&nats, &gateway_ids_subject(gateway_id)).await?;
     {
         let ids = ids.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             while let Some(block) = ids_in.recv().await {
                 ids.add(block);
             }
@@ -369,7 +395,7 @@ pub async fn run(
     }
     {
         let (ids, nats) = (ids.clone(), nats.clone());
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut every_second = tokio::time::interval(Duration::from_secs(1));
             let mut asked: Option<Instant> = None;
             loop {
@@ -404,7 +430,7 @@ pub async fn run(
     let reports: Arc<Mutex<Vec<DebugReport>>> = Arc::default();
     {
         let (reports, clients, nats) = (reports.clone(), clients.clone(), nats.clone());
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut feed: Option<mpsc::UnboundedReceiver<DebugReport>> = None;
             let mut check = tokio::time::interval(Duration::from_millis(500));
             loop {
@@ -436,8 +462,13 @@ pub async fn run(
     let mut assignments = bus::subscribe::<Assignment>(&nats, ASSIGNMENTS).await?;
     {
         let (ownership, out, in_use) = (ownership.clone(), out.clone(), in_use.clone());
-        tokio::spawn(async move {
+        tasks.spawn(async move {
+            let mut term = 0;
             while let Some(assignment) = assignments.recv().await {
+                if assignment.term < term {
+                    continue;
+                }
+                term = assignment.term;
                 bus::set_binary(assignment.binary_bus);
                 bus::set_fake_loss(assignment.fake_loss);
                 *in_use.lock().unwrap() = assignment.spatial.clone();
@@ -460,7 +491,7 @@ pub async fn run(
     {
         let (clients, nats) = (clients.clone(), nats.clone());
         let nats_monitor = options.nats_monitor.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut feed: Option<mpsc::UnboundedReceiver<ProcessStats>> = None;
             let mut latest: BTreeMap<(String, u32), (Instant, ProcessStats)> = BTreeMap::new();
             let mut nats_monitor = nats_monitor.map(stats::NatsMonitor::new);
@@ -512,7 +543,7 @@ pub async fn run(
             nats.clone(),
         );
         let rules = rules.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             // Last tick each cell's events were forwarded for, so none goes out twice.
             let mut forwarded: BTreeMap<u32, u64> = BTreeMap::new();
             loop {
@@ -638,7 +669,7 @@ pub async fn run(
     {
         let (sure, nats) = (sure.clone(), nats.clone());
         let mut acks = bus::subscribe::<Acks>(&nats, &gateway_acks_subject(gateway_id)).await?;
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             loop {
                 tokio::select! {
                     Some(a) = acks.recv() => {
@@ -672,16 +703,18 @@ pub async fn run(
     // session that runs out means the entity leaves, as if the player had just disconnected.
     let sessions: Arc<Mutex<Sessions>> = Arc::default();
     {
-        let (sessions, nats, sure, leave_after) = (
+        let (sessions, nats, sure, leave_after, drain) = (
             sessions.clone(),
             nats.clone(),
             sure.clone(),
             options.leave_after,
+            drain.clone(),
         );
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut every_second = tokio::time::interval(Duration::from_secs(1));
             loop {
                 every_second.tick().await;
+                let _cleanup = drain.track();
                 let gone = sessions
                     .lock()
                     .unwrap()
@@ -697,12 +730,14 @@ pub async fn run(
     // was holding with it, since they have a new one over there.
     {
         let mut back = bus::subscribe::<PlayerBack>(&nats, PLAYERS_BACK).await?;
-        let (sessions, nats, sure) = (sessions.clone(), nats.clone(), sure.clone());
-        tokio::spawn(async move {
+        let (sessions, nats, sure, drain) =
+            (sessions.clone(), nats.clone(), sure.clone(), drain.clone());
+        tasks.spawn(async move {
             while let Some(msg) = back.recv().await {
                 if msg.gateway == gateway_id {
                     continue;
                 }
+                let _cleanup = drain.track();
                 let gone = sessions
                     .lock()
                     .unwrap()
@@ -722,16 +757,17 @@ pub async fn run(
     }
 
     let state = AppState {
-        nats,
+        nats: nats.clone(),
         rules,
         config,
+        drain: drain.clone(),
         options: options.clone(),
         out,
         gateway: gateway_id,
         ids,
         ownership,
         clients,
-        sure,
+        sure: sure.clone(),
         sessions: sessions.clone(),
     };
 
@@ -742,11 +778,32 @@ pub async fn run(
 
     let listener = tokio::net::TcpListener::bind(&options.listen).await?;
     info!(gateway = format!("{gateway_id:08x}"), listen = %options.listen, "gateway listening");
+    let signal_drain = drain.clone();
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        if let Err(err) = shutdown.wait().await {
+            warn!(%err, "gateway shutdown signal failed");
+        }
+        signal_drain.started.store(true, Ordering::SeqCst);
+        info!(
+            gateway = format!("{gateway_id:08x}"),
+            "gateway is draining existing connections"
+        );
+    })
     .await?;
+    loop {
+        if sessions.lock().unwrap().by_account.is_empty()
+            && sure.lock().unwrap().is_empty()
+            && drain.working.load(Ordering::SeqCst) == 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    nats.flush().await?;
     Ok(())
 }
 
@@ -806,12 +863,22 @@ async fn ws_handler(
     ConnectInfo(from): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
+    let guard = state.drain.track();
+    if state.drain.started.load(Ordering::SeqCst) {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let connect = connection(&headers, query, from.to_string());
     match state.rules.connect(&connect) {
-        Ok(account) => ws.on_upgrade(move |socket| handle_socket(socket, state, account)),
+        Ok(account) => ws.on_upgrade(move |socket| async move {
+            let _guard = guard;
+            handle_socket(socket, state, account).await;
+        }),
         Err(reason) => {
             debug!(reason, from = %from, "the world's connect function turned a connection away");
-            ws.on_upgrade(move |socket| reject(socket, reason))
+            ws.on_upgrade(move |socket| async move {
+                let _guard = guard;
+                reject(socket, reason).await;
+            })
         }
     }
 }
@@ -849,6 +916,7 @@ async fn leave(nats: &async_nats::Client, sure: &Arc<Mutex<Unconfirmed>>, id: En
         .unwrap()
         .retain(|env| env.to != Address::Entity { id });
     let leave = GroupCommand {
+        term: 0,
         to: None,
         kind: GroupCommandKind::Leave { id },
     };
@@ -1060,6 +1128,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
         // whoever kicked us has already dealt with it.
         info!(id, "connection closed: taken over");
         return;
+    }
+    if state.drain.started.load(Ordering::SeqCst) {
+        while state.sure.lock().unwrap().any_from(id) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
     match &session {
         // Their entity waits for them, where they left it, until the grace period runs out.

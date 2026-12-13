@@ -34,6 +34,7 @@ use worldmesh_core::subjects::{
     spatial_acks_subject, spatial_inbox_subject, spatial_reports_subject, ASSIGNMENTS,
     DEBUG_REPORTS, HEARTBEATS, SPATIAL_ID_BIT, VIEWERS,
 };
+use worldmesh_core::shutdown::Shutdown;
 use worldmesh_core::{bus, stats, time};
 
 /// After a tick starts, wait at most this long for every group's report before answering
@@ -57,6 +58,11 @@ pub struct SpatialWorld {
     owners: Option<Vec<GroupId>>,
     /// Whether the orchestrator is using this cell at all.
     active: bool,
+    draining: bool,
+    term: u64,
+    groups: BTreeSet<GroupId>,
+    /// Newly acquired chunks can receive an area action before their first reports.
+    warm_until: Option<Instant>,
     /// What each group last told us: (tick, its entities in our area).
     held: BTreeMap<GroupId, (u64, Vec<ViewEntity>)>,
     /// When each group's last report arrived (a lagging group is late, not dead).
@@ -87,6 +93,10 @@ impl SpatialWorld {
             config,
             owners: None,
             active: false,
+            draining: false,
+            term: 0,
+            groups: BTreeSet::new(),
+            warm_until: None,
             held: BTreeMap::new(),
             heard: BTreeMap::new(),
             retired_groups: BTreeSet::new(),
@@ -103,16 +113,47 @@ impl SpatialWorld {
     }
 
     pub fn set_assignment(&mut self, assignment: &Assignment) {
+        if assignment.term < self.term {
+            return;
+        }
+        self.term = assignment.term;
+        let active = assignment.spatial.contains(&self.spatial_id);
+        let acquired =
+            self.owners
+                .as_ref()
+                .map_or(!assignment.draining_spatial.is_empty(), |old| {
+                    assignment
+                        .owners
+                        .iter()
+                        .enumerate()
+                        .any(|(i, &owner)| owner == self.spatial_id && old.get(i) != Some(&owner))
+                });
         self.owners = Some(assignment.owners.clone());
-        self.active = assignment.spatial.contains(&self.spatial_id);
+        self.active = active;
+        self.groups = assignment
+            .groups
+            .iter()
+            .chain(&assignment.draining_groups)
+            .copied()
+            .collect();
+        if active && acquired {
+            let lag = assignment
+                .group_lag
+                .iter()
+                .map(|&(_, ms)| u64::from(ms))
+                .max()
+                .unwrap_or(0);
+            self.warm_until = Some(Instant::now() + Duration::from_millis(GROUP_TIMEOUT_MS + lag));
+        } else if !active {
+            self.warm_until = None;
+        }
         self.retired_groups = assignment.retired_groups.iter().copied().collect();
         self.held.retain(|id, _| !self.retired_groups.contains(id));
         self.heard.retain(|id, _| !self.retired_groups.contains(id));
         self.queries
             .retain(|(id, _)| !self.retired_groups.contains(id));
-        // Groups taken out of use won't confirm anything any more.
         self.sent
-            .retain_confirmers(|id| assignment.groups.contains(&id));
+            .retain_confirmers(|id| !self.retired_groups.contains(&id));
         if !self.active {
             self.held.clear();
             self.heard.clear();
@@ -212,6 +253,20 @@ impl SpatialWorld {
         let (Address::Area { x, y, r }, Kind::Action { .. }) = (env.to, &env.kind) else {
             return;
         };
+        let successors: BTreeSet<GroupId> = if !self.active {
+            let Some(owners) = &self.owners else { return };
+            self.config
+                .chunks_in_circle(x, y, r)
+                .into_iter()
+                .filter_map(|i| owners.get(i).copied())
+                .filter(|&g| g != 0 && g != self.spatial_id)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        if !self.active && (successors.is_empty() || env.hops >= 3) {
+            return;
+        }
         if let Some(to) = env.ack {
             self.acks.entry(to).or_default().envelopes.push(env.key());
             if too_old(env.from.tick, tick) || !self.passed.first(env.key(), tick) {
@@ -224,9 +279,17 @@ impl SpatialWorld {
             .filter(|e| e.id != env.from.id && distance(x, y, e.x, e.y) <= r + AREA_SLACK)
             .map(|e| e.group)
             .collect();
+        groups.extend(successors);
+        if self.warm_until.is_some_and(|until| Instant::now() < until) {
+            // The groups can check the exact circle even when we have no report yet.
+            groups.extend(self.groups.iter().copied());
+        }
         groups.sort_unstable();
         groups.dedup();
         let mut copy = env;
+        if !self.active {
+            copy.hops += 1;
+        }
         copy.via = self.spatial_id;
         if copy.ack.is_some() {
             // We pass it on: the groups confirm it to us now.
@@ -236,7 +299,12 @@ impl SpatialWorld {
             self.sent.track(&copy, targets, tick);
         }
         for group in groups {
-            self.outbox.push((group_inbox_subject(group), copy.clone()));
+            let subject = if self.active {
+                group_inbox_subject(group)
+            } else {
+                spatial_inbox_subject(group)
+            };
+            self.outbox.push((subject, copy.clone()));
         }
     }
 
@@ -458,6 +526,7 @@ impl SpatialWorld {
         Heartbeat {
             role: "spatial".into(),
             id: self.spatial_id,
+            draining: self.draining,
             ..Heartbeat::default()
         }
     }
@@ -482,6 +551,7 @@ pub async fn run(
     config: WorldConfig,
     spatial_id: Option<GroupId>,
 ) -> Result<()> {
+    let mut shutdown = Shutdown::listen()?;
     let spatial_id = spatial_id
         .map(|id| id | SPATIAL_ID_BIT)
         .filter(|&id| id != SPATIAL_ID_BIT)
@@ -507,7 +577,23 @@ pub async fn run(
     // next tick" would jump a whole tick ahead if one arrived just after a boundary.
     let mut next = time::current_tick() + 1;
     let mut collecting: Option<(u64, Instant)> = None;
+    let mut reassigned_at: Option<Instant> = None;
     loop {
+        if reassigned_at.is_some_and(|at| {
+            at.elapsed() >= Duration::from_millis(worldmesh_core::reliable::GIVE_UP_MS)
+        }) && world.unconfirmed() == 0
+            && world.acks.is_empty()
+        {
+            let mut departed = world.heartbeat();
+            departed.departed = true;
+            bus::publish(&nats, HEARTBEATS.to_string(), &departed).await;
+            nats.flush().await?;
+            info!(
+                spatial = format!("{spatial_id:04x}"),
+                "Spatial Layer Cell drained"
+            );
+            return Ok(());
+        }
         let now_tick = time::current_tick();
         if collecting.is_none() && now_tick >= next {
             collecting = Some((now_tick, Instant::now() + WAIT_FOR_GROUPS)); // if behind, catch up
@@ -525,6 +611,15 @@ pub async fn run(
             None => Instant::now() + time::until_tick(next),
         };
         tokio::select! {
+            signal = shutdown.wait(), if !world.draining => {
+                signal?;
+                world.draining = true;
+                info!(spatial = format!("{spatial_id:04x}"), "draining Spatial Layer Cell");
+                bus::publish(&nats, HEARTBEATS.to_string(), &world.heartbeat()).await;
+                if !world.active && world.owners.as_ref().is_some_and(|owners| owners.iter().any(|&id| id != 0)) {
+                    reassigned_at = Some(Instant::now());
+                }
+            }
             Some(report) = reports.recv() => world.receive_report(report),
             // Area actions go straight on, without waiting for the tick: the target groups
             // should have them before their next tick.
@@ -537,9 +632,15 @@ pub async fn run(
             Some(a) = acks.recv() => world.receive_acks(a),
             Some(v) = viewers.recv() => world.receive_viewers(v),
             Some(a) = assignments.recv() => {
+                if a.term < world.term { continue }
                 bus::set_binary(a.binary_bus);
                 bus::set_fake_loss(a.fake_loss);
                 world.set_assignment(&a);
+                if world.draining && !world.active && !a.spatial.is_empty() {
+                    reassigned_at.get_or_insert_with(Instant::now);
+                } else {
+                    reassigned_at = None;
+                }
             }
             _ = tokio::time::sleep_until(wake) => {
                 if let Some((tick, _)) = collecting.take() {
@@ -676,6 +777,9 @@ mod tests {
             group_lag: Vec::new(),
             fake_loss: 0,
             retired_groups: Vec::new(),
+            draining_groups: Vec::new(),
+            draining_spatial: Vec::new(),
+            term: 0,
         }
     }
 
@@ -737,6 +841,48 @@ mod tests {
             ack: None,
             resends: 0,
         }
+    }
+
+    #[test]
+    fn a_new_cell_routes_an_area_before_its_first_report() {
+        let mut new = SpatialWorld::new(EAST, config());
+        let mut assignment = west_east();
+        assignment.owners.fill(EAST);
+        assignment.spatial = vec![EAST];
+        assignment.draining_spatial = vec![WEST];
+        new.set_assignment(&assignment);
+        new.route_area(area(1, 10.0, 10.0, 2.0), 1000);
+        let subjects: Vec<_> = new
+            .take_outbox()
+            .into_iter()
+            .map(|(subject, _)| subject)
+            .collect();
+        assert_eq!(subjects, [group_inbox_subject(1), group_inbox_subject(2)]);
+    }
+
+    #[test]
+    fn a_drained_cell_retries_late_area_actions_through_its_successor() {
+        let mut old = cell();
+        let mut new = SpatialWorld::new(EAST, config());
+        let mut assignment = west_east();
+        assignment.spatial = vec![EAST];
+        assignment.owners.fill(EAST);
+        old.set_assignment(&assignment);
+        new.set_assignment(&assignment);
+        new.receive_report(report(2, 1000, vec![entity(101, 12.0, 10.0)], vec![]));
+
+        let mut action = area(1, 10.0, 10.0, 5.0);
+        action.ack = Some(AckTo::Group(1));
+        old.route_area(action, 1000);
+        assert_eq!(old.unconfirmed(), 1);
+        let (subject, envelope) = old.take_outbox().pop().unwrap();
+        assert_eq!(subject, spatial_inbox_subject(EAST));
+        assert_eq!(envelope.ack, Some(AckTo::Spatial(WEST)));
+        new.route_area(envelope, 1000);
+        assert_eq!(new.take_outbox()[0].0, group_inbox_subject(2));
+        let (_, ack) = new.take_acks().pop().unwrap();
+        old.receive_acks(ack);
+        assert_eq!(old.unconfirmed(), 0);
     }
 
     #[test]

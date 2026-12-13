@@ -157,6 +157,9 @@ pub(crate) struct Meta {
     /// A restored record cannot replay traffic that may already be in its checkpoint.
     #[serde(default)]
     pub checkpoint_tick: u64,
+    /// Sender of the last handoff, for actions forwarded along that handoff.
+    #[serde(default)]
+    pub previous_group: u32,
 }
 
 /// An entity and its bookkeeping, as simulated by a group.

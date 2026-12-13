@@ -28,6 +28,9 @@ fn west_east() -> Assignment {
         group_lag: Vec::new(),
         fake_loss: 0,
         retired_groups: Vec::new(),
+        draining_groups: Vec::new(),
+        draining_spatial: Vec::new(),
+        term: 0,
     }
 }
 
@@ -48,6 +51,7 @@ fn spawn_at(w: &mut GroupWorld, id: u32, x: f32, y: f32, player: bool) {
         parts: Vec::new(),
     };
     w.command(GroupCommand {
+        term: 0,
         to: None,
         kind: GroupCommandKind::Spawn { entities: vec![n] },
     });
@@ -118,6 +122,7 @@ fn command(player: u32, seq: u64, cmd: Command, tick: u64) -> Envelope {
 
 fn release(w: &mut GroupWorld, id: u32, to: u32) {
     w.command(GroupCommand {
+        term: 0,
         to: Some(w.group_id),
         kind: GroupCommandKind::Release {
             moves: vec![(id, to)],
@@ -305,6 +310,7 @@ fn a_late_handoff_for_a_departed_player_is_dropped() {
     let (mut a, mut b) = (world(1), world(2));
     spawn_at(&mut a, 7, 10.0, 10.0, true);
     b.command(GroupCommand {
+        term: 0,
         to: None,
         kind: GroupCommandKind::Leave { id: 7 },
     });
@@ -324,6 +330,7 @@ fn commands_for_another_group_are_ignored() {
         parts: Vec::new(),
     };
     w.command(GroupCommand {
+        term: 0,
         to: Some(2),
         kind: GroupCommandKind::Spawn { entities: vec![n] },
     });
@@ -621,6 +628,7 @@ fn questions_go_with_the_reports_and_answers_show_up_in_nearby() {
             parts: Vec::new(),
         };
         w.command(GroupCommand {
+            term: 0,
             to: None,
             kind: GroupCommandKind::Spawn { entities: vec![n] },
         });
@@ -1233,6 +1241,7 @@ fn lag_queue_hands_things_over_in_arrival_order_once_they_have_waited() {
     let ms = |n: u64| Duration::from_millis(n);
     let cmd = |id: u32| {
         Inbound::Command(GroupCommand {
+            term: 0,
             to: None,
             kind: GroupCommandKind::Leave { id },
         })
@@ -1301,4 +1310,76 @@ fn a_restored_checkpoint_ignores_old_actions_and_late_handoffs_from_a_dead_group
     let entity = surviving.entity(id).unwrap();
     assert_eq!((entity.x, entity.y), (3.5, 4.5));
     assert_eq!(entity.get::<Health>(), Some(&Health(65)));
+}
+
+#[test]
+fn a_previous_leader_cannot_reassign_an_entity_after_takeover() {
+    let mut w = world(1);
+    spawn_at(&mut w, 9, 12.0, 10.0, false);
+    let mut assignment = west_east();
+    assignment.term = 2;
+    w.set_assignment(&assignment);
+    w.command(GroupCommand {
+        term: 1,
+        to: Some(1),
+        kind: GroupCommandKind::Release {
+            moves: vec![(9, 2)],
+        },
+    });
+    assert!(w.take_releases(1000).is_empty());
+    assert!(w.entity(9).is_some());
+}
+
+#[test]
+fn a_reliable_area_action_follows_a_moved_entity_once_after_lost_messages() {
+    let (mut old, mut new) = (world(1), world(2));
+    spawn_at(&mut old, 11, 10.0, 10.0, false);
+    spawn_at(&mut new, 12, 10.0, 10.0, false);
+    old.step(1000);
+    release(&mut old, 11, 2);
+    assert_eq!(old.take_releases(1000).len(), 1, "drop the first handoff");
+
+    let mut env = envelope(
+        Address::Area {
+            x: 10.0,
+            y: 10.0,
+            r: 1.0,
+        },
+        9,
+        1,
+        damage(25),
+    );
+    env.from.tick = 1000;
+    env.via = WEST;
+    env.ack = Some(AckTo::Spatial(WEST));
+    old.receive(env.clone());
+    old.step(1001);
+    assert!(
+        old.take_outbox().is_empty(),
+        "wait for the handoff confirmation"
+    );
+
+    let mut dropped_action = false;
+    for tick in 1002..1030 {
+        old.step(tick);
+        for (_, outbound) in old.take_outbox() {
+            if matches!(outbound.kind, Kind::Action { .. }) && !dropped_action {
+                dropped_action = true;
+            } else if matches!(outbound.to, Address::Area { .. }) {
+                new.receive(outbound.clone());
+                new.receive(outbound); // receive a duplicate
+            } else {
+                new.receive(outbound);
+            }
+        }
+        new.step(tick);
+        for (_, acks) in new.take_acks() {
+            old.receive_acks(acks);
+        }
+    }
+
+    assert!(dropped_action);
+    assert_eq!(new.entity(11).unwrap().get::<Health>(), Some(&Health(75)));
+    assert_eq!(new.entity(12).unwrap().get::<Health>(), Some(&Health(100)));
+    assert_eq!(old.unconfirmed(), 0);
 }

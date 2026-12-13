@@ -105,6 +105,16 @@ impl Change {
     }
 }
 
+/// The dedicated database session holding the orchestrator's advisory lock.
+pub trait ControlLease: Send + Sync {
+    /// The previous leader's checkpoint, if it saved one.
+    fn read(&self) -> BoxFuture<'_, Result<Option<Value>>>;
+    /// Persist state before publishing changes that depend on it.
+    fn write(&self, state: Value) -> BoxFuture<'_, Result<()>>;
+    /// Fail if the session that owns the lock is gone.
+    fn check(&self) -> BoxFuture<'_, Result<()>>;
+}
+
 /// Where a world's entities are saved.
 pub trait Store: Send + Sync + 'static {
     /// Apply these changes. A change older (by tick) than what's stored for its entity is
@@ -133,6 +143,16 @@ pub trait Store: Send + Sync + 'static {
 
     /// Forget removal markers older than this. Returns how many.
     fn forget_removed(&self, older_than: Duration) -> BoxFuture<'_, Result<u64>>;
+
+    /// Whether this store can coordinate active and standby orchestrators.
+    fn supports_control_lease(&self) -> bool {
+        false
+    }
+
+    /// Try to become the active orchestrator. Dropping the lease releases it.
+    fn try_control_lease(&self) -> BoxFuture<'_, Result<Option<Box<dyn ControlLease>>>> {
+        Box::pin(async { bail!("this store does not support orchestrator failover") })
+    }
 
     /// Whether this store can coordinate transactions across group processes.
     fn supports_transactions(&self) -> bool {

@@ -19,7 +19,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::{info, warn};
 
 use crate::transactions::{Decision, Exchange, Transaction};
-use crate::{BoxFuture, Change, Checkpoint, EntityId, SavedEntity, Store};
+use crate::{BoxFuture, Change, Checkpoint, ControlLease, EntityId, SavedEntity, Store};
 
 // Every group can open the same empty database at startup.
 const SCHEMA: &str = "
@@ -46,6 +46,10 @@ CREATE INDEX IF NOT EXISTS worldmesh_transactions_participants
     ON worldmesh_transactions USING gin (participants) WHERE deadline IS NOT NULL;
 CREATE INDEX IF NOT EXISTS worldmesh_transactions_deadline
     ON worldmesh_transactions (deadline) WHERE deadline IS NOT NULL;
+CREATE TABLE IF NOT EXISTS worldmesh_control (
+    singleton boolean PRIMARY KEY CHECK (singleton),
+    state jsonb NOT NULL
+);
 COMMIT;
 ";
 
@@ -104,6 +108,40 @@ impl PostgresStore {
             *guard = Some(client);
         }
         Ok(guard)
+    }
+}
+
+struct PostgresControl(Client);
+
+impl ControlLease for PostgresControl {
+    fn read(&self) -> BoxFuture<'_, Result<Option<Value>>> {
+        Box::pin(async move {
+            let row = self
+                .0
+                .query_opt("SELECT state FROM worldmesh_control WHERE singleton", &[])
+                .await?;
+            Ok(row.map(|r| r.get(0)))
+        })
+    }
+
+    fn write(&self, state: Value) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.0
+                .execute(
+                    "INSERT INTO worldmesh_control VALUES (true, $1)
+                 ON CONFLICT (singleton) DO UPDATE SET state = EXCLUDED.state",
+                    &[&state],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn check(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.0.simple_query("SELECT 1").await?;
+            Ok(())
+        })
     }
 }
 
@@ -305,6 +343,30 @@ impl Store for PostgresStore {
         })
     }
 
+    fn supports_control_lease(&self) -> bool {
+        true
+    }
+
+    fn try_control_lease(&self) -> BoxFuture<'_, Result<Option<Box<dyn ControlLease>>>> {
+        Box::pin(async move {
+            // Never reconnect a lease. A new connection must acquire its own lock.
+            let (client, connection) = self.config.connect(self.tls.clone()).await?;
+            tokio::spawn(async move {
+                if let Err(err) = connection.await {
+                    warn!(%err, "Postgres orchestrator connection closed");
+                }
+            });
+            let row = client
+                .query_one(
+                    "SELECT pg_try_advisory_lock(hashtext('worldmesh orchestrator'))",
+                    &[],
+                )
+                .await?;
+            let acquired: bool = row.get(0);
+            Ok(acquired.then(|| Box::new(PostgresControl(client)) as Box<dyn ControlLease>))
+        })
+    }
+
     fn supports_transactions(&self) -> bool {
         true
     }
@@ -458,7 +520,9 @@ mod tests {
             guard
                 .as_ref()
                 .unwrap()
-                .batch_execute("DROP TABLE worldmesh_entities, worldmesh_transactions")
+                .batch_execute(
+                    "DROP TABLE worldmesh_entities, worldmesh_transactions, worldmesh_control",
+                )
                 .await
                 .unwrap();
         }
@@ -466,6 +530,24 @@ mod tests {
         crate::tests::behaves(&store).await;
         crate::tests::transactions_are_atomic(&store).await;
         crate::tests::recovers_only_the_requested_checkpoints(&store).await;
+        let active = store.try_control_lease().await.unwrap().unwrap();
+        active
+            .write(serde_json::json!({"term": 7, "player_next": 513}))
+            .await
+            .unwrap();
+        assert!(store.try_control_lease().await.unwrap().is_none());
+        drop(active);
+        let standby = loop {
+            if let Some(lease) = store.try_control_lease().await.unwrap() {
+                break lease;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(
+            standby.read().await.unwrap(),
+            Some(serde_json::json!({"term": 7, "player_next": 513}))
+        );
+        standby.check().await.unwrap();
         assert!(store.describe().starts_with("postgres://"));
         assert!(!store.describe().contains("secret"));
     }

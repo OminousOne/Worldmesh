@@ -2546,6 +2546,7 @@ dependencies = [
  "anyhow",
  "async-nats",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "worldmesh-core",

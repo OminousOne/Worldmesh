@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 use crate::{merge, Change, Store};
@@ -22,32 +23,55 @@ struct Counts {
     waiting: AtomicU64,
 }
 
+enum Request {
+    Write(Vec<Change>),
+    Flush(oneshot::Sender<()>),
+}
+
+fn collect(
+    request: Request,
+    waiting: &mut BTreeMap<u32, Change>,
+    flushes: &mut Vec<oneshot::Sender<()>>,
+) {
+    match request {
+        Request::Write(changes) => merge(waiting, changes),
+        Request::Flush(done) => flushes.push(done),
+    }
+}
+
 /// A handle for queueing changes; the writing happens on a task it spawned.
 #[derive(Clone)]
 pub struct Saver {
-    tx: UnboundedSender<Vec<Change>>,
+    tx: UnboundedSender<Request>,
     counts: Arc<Counts>,
 }
 
 impl Saver {
     /// Start writing to `store` (needs a Tokio runtime).
     pub fn spawn(store: Arc<dyn Store>) -> Self {
-        let (tx, mut rx) = unbounded_channel::<Vec<Change>>();
+        let (tx, mut rx) = unbounded_channel::<Request>();
         let counts = Arc::new(Counts::default());
         let c = counts.clone();
         tokio::spawn(async move {
             let mut waiting: BTreeMap<u32, Change> = BTreeMap::new();
+            let mut flushes = Vec::new();
             let mut backoff = Duration::from_millis(500);
             let mut failing = false;
             loop {
                 if waiting.is_empty() {
                     let Some(first) = rx.recv().await else { return };
-                    merge(&mut waiting, first);
+                    collect(first, &mut waiting, &mut flushes);
                 }
                 while let Ok(more) = rx.try_recv() {
-                    merge(&mut waiting, more);
+                    collect(more, &mut waiting, &mut flushes);
                 }
                 c.waiting.store(waiting.len() as u64, Relaxed);
+                if waiting.is_empty() {
+                    for done in flushes.drain(..) {
+                        let _ = done.send(());
+                    }
+                    continue;
+                }
                 let batch: Vec<Change> = {
                     let ids: Vec<u32> = waiting.keys().take(BATCH).copied().collect();
                     ids.iter().filter_map(|id| waiting.remove(id)).collect()
@@ -61,6 +85,11 @@ impl Saver {
                             failing = false;
                         }
                         backoff = Duration::from_millis(500);
+                        if waiting.is_empty() {
+                            for done in flushes.drain(..) {
+                                let _ = done.send(());
+                            }
+                        }
                     }
                     Err(err) => {
                         if !failing {
@@ -89,8 +118,18 @@ impl Saver {
     /// Write these changes soon.
     pub fn queue(&self, changes: Vec<Change>) {
         if !changes.is_empty() {
-            let _ = self.tx.send(changes);
+            let _ = self.tx.send(Request::Write(changes));
         }
+    }
+
+    /// Wait for every change queued before this call to reach the store.
+    pub async fn flush(&self) -> anyhow::Result<()> {
+        let (done, wait) = oneshot::channel();
+        self.tx
+            .send(Request::Flush(done))
+            .map_err(|_| anyhow::anyhow!("saver stopped"))?;
+        wait.await?;
+        Ok(())
     }
 
     /// Entities written since the last call.
@@ -138,6 +177,17 @@ mod tests {
         fn describe(&self) -> String {
             "flaky".into()
         }
+    }
+
+    #[tokio::test]
+    async fn a_flush_waits_for_queued_writes() {
+        let store = Arc::new(MemoryStore::default());
+        let saver = Saver::spawn(store.clone());
+        for id in 1..=1_100 {
+            saver.queue(vec![Change::Save(saved(id, 20, 42))]);
+        }
+        saver.flush().await.unwrap();
+        assert_eq!(store.entities().len(), 1_100);
     }
 
     #[tokio::test]

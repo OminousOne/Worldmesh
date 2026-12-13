@@ -8,7 +8,7 @@ A world is NATS plus four kinds of process, all from your game's one binary, and
 | Process | How many | Notes |
 | --- | --- | --- |
 | NATS | 1, or a cluster of any size | Port 4222. Turn on monitoring (`-m 8222`): the gateway can show it in the metrics. See [Scaling the bus](#scaling-the-bus). |
-| Orchestrator | Exactly 1 | Starts with `--groups` and `--spatial` in use |
+| Orchestrator | 1 active, optional standbys with Postgres | Starts with `--groups` and `--spatial` in use |
 | Group processes | Any number | Each runs as many Server Entity Groups as the orchestrator asks for |
 | Spatial Layer Cells | Any number | One cell per process. Run a few more than you use, to scale into. |
 | Gateways | Any number, down to one per player | Each holds its players' WebSockets. Put them behind a load balancer. |
@@ -40,6 +40,23 @@ export NATS_URL=nats://nats-1:4222,nats://nats-2:4222,nats://nats-3:4222
 - **Regions.** For a world served from several places, NATS [superclusters](https://docs.nats.io/running-a-nats-service/configuration/gateways) join clusters, and send across only what the other side subscribes to.
 
 A few subjects reach every process of a role: assignments, where players are looking, and actions sent to everyone. They're small, or rare, or both.
+
+## Orchestrator failover
+
+Start two or more orchestrators on the same NATS bus with the same `STORE_URL`. One holds the Postgres leadership lock. The rest wait to acquire it. Run them on separate hosts if you need to survive a host failure.
+
+The active orchestrator records its assignment, player ID allocations, and outstanding placements in Postgres. A standby takes over after the old database session ends, then checks the groups’ heartbeats before replaying pending work. The groups keep simulating while placement waits. Use one orchestrator for a world without Postgres.
+
+## Rolling restarts
+
+Start replacement capacity before sending `SIGTERM`, and wait for each process to exit before removing the next one.
+
+- **Group hosts** stop taking placements. As their entities hand off, they continue forwarding actions, retrying unconfirmed spawns, and writing saves. A host with live entities waits for another host to take them.
+- **Spatial Layer Cells** wait for reassignment, forward area actions that still arrive on their old subjects, and finish their outstanding deliveries. The last cell waits for a replacement.
+- **Gateways** stop accepting connections. Existing WebSockets and their command and input retries stay up. The gateway exits after the sockets close and local reconnect grace periods end. Cross-gateway session transfer is [tracked in #38](https://github.com/OminousOne/Worldmesh/issues/38).
+- **The active orchestrator** finishes publishing its control work and releases the leadership lock. A running standby can take over.
+
+Allow time for drains in your process supervisor. An immediate kill uses crash recovery instead.
 
 ## Saving
 

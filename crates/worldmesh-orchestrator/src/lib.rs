@@ -33,16 +33,18 @@ use tracing::{info, warn};
 use worldmesh_core::config::{partition, WorldConfig};
 use worldmesh_core::protocol::{
     Assignment, DebugCommand, EntityId, GroupCommand, GroupCommandKind, GroupId, Heartbeat,
-    HostCommand, JoinRequest, NewEntity, PlayerIdRequest, PlayerIds, SpawnRequest,
+    HostCommand, JoinRequest, NewEntity, PlayerIdRequest, PlayerIds, SpawnReceipt, SpawnRequest,
     SPAWNED_ID_START,
 };
+use worldmesh_core::shutdown::Shutdown;
 use worldmesh_core::subjects::{
-    gateway_ids_subject, random_process_id, ASSIGNMENTS, DEBUG_COMMANDS, GROUP_COMMANDS,
-    HEARTBEATS, HOST_COMMANDS, JOINS, PLAYER_IDS, SPAWNS,
+    gateway_ids_subject, random_process_id, spawn_receipt_subject, ASSIGNMENTS, DEBUG_COMMANDS,
+    GROUP_COMMANDS, HEARTBEATS, HOST_COMMANDS, JOINS, PLAYER_IDS, SPAWNS,
 };
 use worldmesh_core::{bus, stats, time};
-use worldmesh_store::Store;
+use worldmesh_store::{ControlLease, Store};
 
+mod control;
 mod recovery;
 
 use recovery::{Lookup, Lost, PlayerJoin, Recovery};
@@ -60,6 +62,7 @@ const ID_GRACE: Duration = Duration::from_millis(2500);
 const MAX_ID_BLOCK: u32 = 256;
 /// Saved entities are brought back once the orchestrator has run this long (and heard from
 /// every group), so it knows which are still in the world.
+const TAKEOVER_GRACE: Duration = Duration::from_secs(1);
 const LOAD_AFTER: Duration = Duration::from_secs(4);
 /// A group is asked again for a saved entity it hasn't brought back after this long.
 const LOAD_AGAIN_AFTER: Duration = Duration::from_secs(5);
@@ -268,6 +271,8 @@ struct Orchestrator {
     spatial: BTreeMap<u32, Instant>,
     /// Group processes: when last heard from, and the groups they run.
     hosts: BTreeMap<u32, (Instant, Vec<u32>)>,
+    draining_hosts: BTreeSet<u32>,
+    draining_spatial: BTreeSet<GroupId>,
     /// Groups asked for and not heard from yet: id -> (process, when asked).
     starting: BTreeMap<u32, (u32, Instant)>,
     /// Groups recently stopped (a late heartbeat from one is ignored).
@@ -278,6 +283,12 @@ struct Orchestrator {
     idle_since: BTreeMap<u32, Instant>,
     current: Option<Assignment>,
     version: u64,
+    term: u64,
+    lease: Option<Box<dyn ControlLease>>,
+    checkpoint_dirty: bool,
+    confirmed_spawns: BTreeMap<GroupId, u64>,
+    unconfirmed_placements: BTreeMap<EntityId, (GroupId, NewEntity)>,
+    last_place_retry: Instant,
     /// Where each entity is, as far as we know: entity -> (group, x, y). From heartbeats, plus
     /// what we placed or moved since.
     members: BTreeMap<u32, (u32, f32, f32)>,
@@ -313,52 +324,164 @@ struct Orchestrator {
 }
 
 impl Orchestrator {
+    async fn checkpoint(&mut self) -> Result<()> {
+        if let Some(lease) = &self.lease {
+            let state = control::Checkpoint {
+                term: self.term,
+                assignment: self.current.clone(),
+                groups: self.desired_groups,
+                spatial: self.desired_spatial,
+                next_spawn: self.next_spawn_id,
+                next_player: self.player_ids.next,
+                placed: self.unconfirmed_placements.clone(),
+                accepted: self.confirmed_spawns.clone(),
+                players: self
+                    .players
+                    .iter()
+                    .map(|(&id, p)| (id, (p.gateway, p.first_tick)))
+                    .collect(),
+                retired: self.retired.clone(),
+                to_recover: self.recovery.lost.keys().copied().collect(),
+                loading: self
+                    .pending_loads
+                    .iter()
+                    .map(|(&id, p)| (id, p.group))
+                    .collect(),
+            };
+            lease.write(serde_json::to_value(state)?).await?;
+        }
+        self.checkpoint_dirty = false;
+        Ok(())
+    }
+
+    fn restore_control(&mut self, state: control::Checkpoint, now: Instant) {
+        self.term = state.term + 1;
+        if let Some(assignment) = state.assignment {
+            self.version = assignment.version + 1;
+            self.binary_bus = assignment.binary_bus;
+            self.fake_loss = assignment.fake_loss;
+            self.lag = assignment.group_lag.iter().copied().collect();
+            self.current = Some(assignment);
+            self.desired_groups = state.groups.max(1);
+            self.desired_spatial = state.spatial.max(1);
+        }
+        self.next_spawn_id = state.next_spawn.max(self.next_spawn_id);
+        self.player_ids.next = state.next_player.max(1);
+        self.unconfirmed_placements = state.placed;
+        self.confirmed_spawns = state.accepted;
+        self.retired = state.retired;
+        for (id, (gateway, first_tick)) in state.players {
+            self.players.insert(
+                id,
+                PlayerJoin {
+                    gateway,
+                    first_tick,
+                    last_join: now,
+                },
+            );
+            self.gateways.insert(gateway, now);
+        }
+        for id in state.to_recover {
+            if id >= SPAWNED_ID_START {
+                self.recovery.lost.insert(id, Lost::Spawned);
+            } else if let Some(player) = self.players.get(&id) {
+                self.recovery.lost.insert(id, Lost::Player(*player));
+            }
+        }
+        self.recovery.after = Some(now);
+        self.pending_loads
+            .extend(state.loading.into_iter().map(|(id, group)| {
+                (
+                    id,
+                    LoadRequest {
+                        group,
+                        asked: now,
+                        tries: 0,
+                    },
+                )
+            }));
+    }
+
+    async fn retry_placements(&mut self, now: Instant) -> Result<()> {
+        if now.duration_since(self.last_place_retry) < Duration::from_millis(500) {
+            return Ok(());
+        }
+        self.last_place_retry = now;
+        let active = self.groups_accepting_entities();
+        let mut by_group = BTreeMap::<GroupId, Vec<NewEntity>>::new();
+        let mut changed = false;
+        for (&id, (group, entity)) in &mut self.unconfirmed_placements {
+            if !self.groups.contains_key(group) {
+                if !self.retired.contains(group) || active.is_empty() {
+                    continue;
+                }
+                *group = active[id as usize % active.len()];
+                changed = true;
+            }
+            by_group.entry(*group).or_default().push(entity.clone());
+        }
+        if changed {
+            self.checkpoint().await?;
+        }
+        for (group, entities) in by_group {
+            self.send_spawn(group, entities).await;
+        }
+        Ok(())
+    }
+
+    async fn send_spawn(&self, group: GroupId, mut entities: Vec<NewEntity>) {
+        // Accumulated retries for one group can exceed the size of one original request.
+        while !entities.is_empty() {
+            let rest = entities.split_off(entities.len().min(100));
+            self.send(Some(group), GroupCommandKind::Spawn { entities })
+                .await;
+            entities = rest;
+        }
+    }
+
     /// Move saved entities into the world: start reading them, place them, ask again for any
     /// that haven't come back. `index` delivers the list once read.
     async fn load_saved(
         &mut self,
         started: Instant,
         index: &tokio::sync::mpsc::UnboundedSender<Index>,
-    ) {
+    ) -> Result<()> {
         let Some(store) = self.store.clone() else {
             self.loading = Loading::Done;
-            return;
+            return Ok(());
         };
         match &mut self.loading {
             Loading::Unread(at) => {
                 if Instant::now() < *at {
-                    return;
+                    return Ok(());
                 }
                 self.loading = Loading::Reading;
                 let tx = index.clone();
                 tokio::spawn(async move {
-                    let result = async {
-                        store.abort_pending_transactions().await?;
-                        store.index().await
-                    };
-                    let _ = tx.send(result.await);
+                    let _ = tx.send(store.index().await);
                 });
             }
             Loading::Waiting(_) => {
                 if started.elapsed() < LOAD_AFTER
                     || !self.starting.is_empty()
-                    || self.active_groups().is_empty()
+                    || self.groups_accepting_entities().is_empty()
                 {
-                    return;
+                    return Ok(());
                 }
                 let Loading::Waiting(list) = std::mem::replace(&mut self.loading, Loading::Done)
                 else {
                     unreachable!()
                 };
-                self.place_saved(list).await;
+                self.place_saved(list).await?;
             }
             Loading::Reading | Loading::Done => {}
         }
+        Ok(())
     }
 
     /// The list of saved entities arrived: from now on new entities avoid their ids, and the
     /// spawns that waited for it go ahead.
-    async fn saved_listed(&mut self, index: Index) {
+    async fn saved_listed(&mut self, index: Index) -> Result<()> {
         let list = match index {
             Ok(list) => list,
             Err(err) => {
@@ -367,19 +490,20 @@ impl Orchestrator {
                     "reading saved entities failed: trying again"
                 );
                 self.loading = Loading::Unread(Instant::now() + Duration::from_secs(1));
-                return;
+                return Ok(());
             }
         };
         self.saved_ids.extend(list.iter().map(|&(id, ..)| id));
         self.loading = Loading::Waiting(list);
         for request in std::mem::take(&mut self.held_spawns) {
-            self.spawn(request).await;
+            self.spawn(request).await?;
         }
+        Ok(())
     }
 
     /// Place saved entities that are not in the world or already being loaded.
-    async fn place_saved(&mut self, list: Vec<(EntityId, f32, f32)>) {
-        let groups = self.active_groups();
+    async fn place_saved(&mut self, list: Vec<(EntityId, f32, f32)>) -> Result<()> {
+        let groups = self.groups_accepting_entities();
         let missing: Vec<_> = list
             .into_iter()
             .filter(|(id, ..)| {
@@ -387,7 +511,7 @@ impl Orchestrator {
             })
             .collect();
         if groups.is_empty() || missing.is_empty() {
-            return;
+            return Ok(());
         }
         // Placed like everyone else: the plan keeps neighbours together.
         let mut all: Vec<(EntityId, f32, f32)> = self
@@ -404,6 +528,7 @@ impl Orchestrator {
         for (id, ..) in missing {
             let group = planned.get(&id).copied().unwrap_or(groups[0]);
             self.saved_ids.insert(id);
+            self.checkpoint_dirty = true;
             self.pending_loads.insert(
                 id,
                 LoadRequest {
@@ -418,9 +543,11 @@ impl Orchestrator {
             n = by_group.values().map(Vec::len).sum::<usize>(),
             "bringing back saved entities"
         );
+        self.checkpoint().await?;
         for (group, ids) in by_group {
             self.ask_to_load(group, ids).await;
         }
+        Ok(())
     }
 
     /// Retry a load only on its current group. Once a group dies, its pending assignments
@@ -478,6 +605,7 @@ impl Orchestrator {
             self.idle_since.remove(&group);
         }
         self.retired.extend(dead.iter().copied());
+        self.checkpoint_dirty = true;
         missing.extend(
             self.members
                 .iter()
@@ -551,10 +679,10 @@ impl Orchestrator {
         });
     }
 
-    async fn found_lost(&mut self, (after, ids, result): Lookup) {
+    async fn found_lost(&mut self, (after, ids, result): Lookup) -> Result<()> {
         self.recovery.reading = false;
-        if self.recovery.after != Some(after) || self.groups.is_empty() {
-            return;
+        if self.recovery.after != Some(after) || self.groups_accepting_entities().is_empty() {
+            return Ok(());
         }
         match result {
             Ok(checkpoints) => {
@@ -563,19 +691,22 @@ impl Orchestrator {
                     .lost
                     .retain(|id, _| !self.members.contains_key(id));
                 let found = self.recovery.found(ids, checkpoints, &self.pending_joins);
-                self.place_saved(found).await;
+                self.checkpoint_dirty = true;
+                self.place_saved(found).await?;
             }
             Err(err) => {
                 warn!(%err, "looking up checkpoints for a lost group failed: retrying");
                 self.recovery.retry_at = Some(Instant::now() + Duration::from_secs(1));
             }
         }
+        Ok(())
     }
 
     async fn ask_to_load(&self, group: GroupId, ids: Vec<EntityId>) {
         for chunk in ids.chunks(LOAD_BATCH) {
             let cmd = GroupCommand {
                 to: Some(group),
+                term: self.term,
                 kind: GroupCommandKind::Load {
                     ids: chunk.to_vec(),
                 },
@@ -586,17 +717,40 @@ impl Orchestrator {
 
     /// Groups in use: the ones already in use keep their place (so "Group 2" stays Group 2),
     /// extra ones are added in id order, and scaling down drops the last ones.
+    fn draining_groups(&self) -> BTreeSet<GroupId> {
+        self.draining_hosts
+            .iter()
+            .filter_map(|id| self.hosts.get(id))
+            .flat_map(|(_, groups)| groups.iter().copied())
+            .collect()
+    }
+
+    fn groups_accepting_entities(&self) -> Vec<GroupId> {
+        let draining = self.draining_groups();
+        self.active_groups()
+            .into_iter()
+            .filter(|g| !draining.contains(g))
+            .collect()
+    }
+
     fn active_groups(&self) -> Vec<u32> {
         let current = self
             .current
             .as_ref()
             .map(|c| c.groups.as_slice())
             .unwrap_or(&[]);
-        stable_pick(
-            current,
-            &self.groups.keys().copied().collect::<Vec<_>>(),
-            self.desired_groups,
-        )
+        let draining = self.draining_groups();
+        let mut available: Vec<_> = self
+            .groups
+            .keys()
+            .copied()
+            .filter(|g| !draining.contains(g))
+            .collect();
+        if available.is_empty() {
+            // Keep the last live groups serving their existing entities until a replacement arrives.
+            available.extend(self.groups.keys().copied());
+        }
+        stable_pick(current, &available, self.desired_groups)
     }
 
     fn active_spatial(&self) -> Vec<u32> {
@@ -605,16 +759,34 @@ impl Orchestrator {
             .as_ref()
             .map(|c| c.spatial.as_slice())
             .unwrap_or(&[]);
-        stable_pick(
-            current,
-            &self.spatial.keys().copied().collect::<Vec<_>>(),
-            self.desired_spatial,
-        )
+        let mut available: Vec<_> = self
+            .spatial
+            .keys()
+            .copied()
+            .filter(|s| !self.draining_spatial.contains(s))
+            .collect();
+        if available.is_empty() {
+            available.extend(self.spatial.keys().copied());
+        }
+        stable_pick(current, &available, self.desired_spatial)
     }
 
     fn heartbeat(&mut self, hb: Heartbeat) {
         let now = Instant::now();
         if hb.role == "host" {
+            if hb.departed {
+                self.hosts.remove(&hb.id);
+                self.draining_hosts.remove(&hb.id);
+                for id in hb.groups {
+                    self.groups.remove(&id);
+                    self.retired.insert(id);
+                }
+                self.checkpoint_dirty = true;
+                return;
+            }
+            if hb.draining {
+                self.draining_hosts.insert(hb.id);
+            }
             if self.hosts.insert(hb.id, (now, hb.groups)).is_none() {
                 info!(
                     process = format!("{:04x}", hb.id),
@@ -629,6 +801,14 @@ impl Orchestrator {
             return;
         }
         if hb.role == "spatial" {
+            if hb.departed {
+                self.spatial.remove(&hb.id);
+                self.draining_spatial.remove(&hb.id);
+                return;
+            }
+            if hb.draining {
+                self.draining_spatial.insert(hb.id);
+            }
             if self.spatial.insert(hb.id, now).is_none() {
                 info!(
                     spatial = format!("{:04x}", hb.id),
@@ -647,6 +827,9 @@ impl Orchestrator {
         self.members.retain(|_, (g, ..)| *g != hb.id);
         for &(id, x, y) in &hb.entities {
             self.placements.remove(&id);
+            if self.unconfirmed_placements.remove(&id).is_some() {
+                self.checkpoint_dirty = true;
+            }
             self.members.insert(id, (hb.id, x, y));
         }
         self.groups.insert(
@@ -662,17 +845,21 @@ impl Orchestrator {
         bus::publish(
             &self.nats,
             GROUP_COMMANDS.to_string(),
-            &GroupCommand { to, kind },
+            &GroupCommand {
+                to,
+                kind,
+                term: self.term,
+            },
         )
         .await;
     }
 
     /// Place new entities in the groups in use (counts stay even, neighbours together); nobody
     /// already placed moves.
-    async fn place(&mut self, new: Vec<NewEntity>) {
-        let groups = self.active_groups();
+    async fn place(&mut self, new: Vec<NewEntity>) -> Result<()> {
+        let groups = self.groups_accepting_entities();
         if groups.is_empty() || new.is_empty() {
-            return;
+            return Ok(());
         }
         let mut all: Vec<(u32, f32, f32)> = self
             .members
@@ -689,17 +876,19 @@ impl Orchestrator {
             let g = planned[&n.id];
             self.members.insert(n.id, (g, n.x, n.y));
             self.placements.insert(n.id, (g, now));
+            self.unconfirmed_placements.insert(n.id, (g, n.clone()));
             by_group.entry(g).or_default().push(n);
         }
+        self.checkpoint().await?;
         for (g, entities) in by_group {
             info!(
                 group = format!("{g:04x}"),
                 count = entities.len(),
                 "placing entities"
             );
-            self.send(Some(g), GroupCommandKind::Spawn { entities })
-                .await;
+            self.send_spawn(g, entities).await;
         }
+        Ok(())
     }
 
     fn join(&mut self, join: JoinRequest) {
@@ -720,13 +909,15 @@ impl Orchestrator {
         self.players.remove(&id);
         self.pending_joins.remove(&id);
         self.placements.remove(&id);
+        self.unconfirmed_placements.remove(&id);
+        self.checkpoint_dirty = true;
         self.pending_loads.remove(&id);
         self.recovery.lost.remove(&id);
     }
 
-    async fn place_joins(&mut self) {
-        if self.active_groups().is_empty() {
-            return;
+    async fn place_joins(&mut self) -> Result<()> {
+        if self.groups_accepting_entities().is_empty() {
+            return Ok(());
         }
         let mut pending = std::mem::take(&mut self.pending_joins);
         // A gateway claims its lost player by re-joining with the same id. Wait for the
@@ -734,7 +925,10 @@ impl Orchestrator {
         pending.retain(|id, _| !self.members.contains_key(id));
         let mut joins = Vec::new();
         for (id, join) in pending {
-            if self.recovery.lost.contains_key(&id) || self.pending_loads.contains_key(&id) {
+            if self.recovery.lost.contains_key(&id)
+                || self.pending_loads.contains_key(&id)
+                || self.unconfirmed_placements.contains_key(&id)
+            {
                 self.pending_joins.insert(id, join);
             } else {
                 joins.push(NewEntity {
@@ -747,7 +941,7 @@ impl Orchestrator {
                 });
             }
         }
-        self.place(joins).await;
+        self.place(joins).await
     }
 
     /// A gateway that stopped can't say its players left: remove their entities for it. Also
@@ -776,6 +970,7 @@ impl Orchestrator {
                 self.player_left(id);
                 let leave = GroupCommand {
                     to: None,
+                    term: self.term,
                     kind: GroupCommandKind::Leave { id },
                 };
                 bus::publish(&self.nats, GROUP_COMMANDS.to_string(), &leave).await;
@@ -792,14 +987,29 @@ impl Orchestrator {
     }
 
     /// Entities the game spawned: give each an id, then place them like joins.
-    async fn spawn(&mut self, request: SpawnRequest) {
-        if self.retired.contains(&request.from_group) {
-            return;
+    async fn spawn(&mut self, request: SpawnRequest) -> Result<()> {
+        let group = request.from_group;
+        let tick = request.tick;
+        if tick != 0
+            && self
+                .confirmed_spawns
+                .get(&group)
+                .is_some_and(|&seen| tick <= seen)
+        {
+            self.ack_spawn(group, tick).await;
+            return Ok(());
         }
-        if matches!(self.loading, Loading::Unread(_) | Loading::Reading) {
-            // Until the saved ids are known, any id could be a saved entity's.
-            self.held_spawns.push(request);
-            return;
+        if self.retired.contains(&group) {
+            return Ok(());
+        }
+        if self.groups_accepting_entities().is_empty()
+            || matches!(self.loading, Loading::Unread(_) | Loading::Reading)
+        {
+            if tick == 0 {
+                self.held_spawns.push(request);
+            }
+            // A group with a numbered batch will resend while no placement is possible.
+            return Ok(());
         }
         let mut entities = request.entities;
         for e in &mut entities {
@@ -808,10 +1018,27 @@ impl Orchestrator {
                     || self.saved_ids.contains(&id)
                     || self.recovery.lost.contains_key(&id)
                     || self.pending_loads.contains_key(&id)
+                    || self.unconfirmed_placements.contains_key(&id)
             });
             e.player = false;
         }
-        self.place(entities).await;
+        if tick != 0 {
+            self.confirmed_spawns.insert(group, tick);
+        }
+        self.place(entities).await?;
+        if tick != 0 {
+            self.ack_spawn(group, tick).await;
+        }
+        Ok(())
+    }
+
+    async fn ack_spawn(&self, group: GroupId, tick: u64) {
+        bus::publish(
+            &self.nats,
+            spawn_receipt_subject(group),
+            &SpawnReceipt { tick },
+        )
+        .await;
     }
 
     /// Hand off entities to where the plan wants them. `everyone`: re-split all entities
@@ -838,7 +1065,11 @@ impl Orchestrator {
                 .moves_sent
                 .get(&id)
                 .is_some_and(|m| now.duration_since(m.at) < RESEND_MOVE_AFTER);
-            if from != to && (everyone || stranded) && !recently {
+            if from != to
+                && (everyone || stranded)
+                && !recently
+                && !self.unconfirmed_placements.contains_key(&id)
+            {
                 by_group.entry(from).or_default().push((id, to));
             }
         }
@@ -869,15 +1100,30 @@ impl Orchestrator {
         let now = Instant::now();
         self.starting
             .retain(|_, (_, at)| now.duration_since(*at) < START_TIMEOUT);
-        let have = self.groups.len() + self.starting.len();
+        let draining = self.draining_groups();
+        let have = self.groups.keys().filter(|g| !draining.contains(g)).count()
+            + self
+                .starting
+                .values()
+                .filter(|(host, _)| !self.draining_hosts.contains(host))
+                .count();
         let want = self.desired_groups as usize;
         if have >= want || self.hosts.is_empty() {
             return;
         }
-        let mut load: BTreeMap<u32, usize> =
-            self.hosts.iter().map(|(&h, (_, g))| (h, g.len())).collect();
+        let mut load: BTreeMap<u32, usize> = self
+            .hosts
+            .iter()
+            .filter(|(host, _)| !self.draining_hosts.contains(host))
+            .map(|(&h, (_, g))| (h, g.len()))
+            .collect();
+        if load.is_empty() {
+            return;
+        }
         for (h, _) in self.starting.values() {
-            *load.entry(*h).or_default() += 1;
+            if let Some(load) = load.get_mut(h) {
+                *load += 1;
+            }
         }
         let mut by_host: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         for _ in have..want {
@@ -913,6 +1159,7 @@ impl Orchestrator {
                     host,
                     start,
                     stop: Vec::new(),
+                    term: self.term,
                 },
             )
             .await;
@@ -938,11 +1185,9 @@ impl Orchestrator {
             if now.duration_since(since) < IDLE_BEFORE_STOP {
                 continue;
             }
-            if let Some((&host, _)) = self
-                .hosts
-                .iter()
-                .find(|(_, (_, groups))| groups.contains(&g))
-            {
+            if let Some((&host, _)) = self.hosts.iter().find(|(host, (_, groups))| {
+                !self.draining_hosts.contains(host) && groups.contains(&g)
+            }) {
                 stops.entry(host).or_default().push(g);
             }
         }
@@ -964,6 +1209,7 @@ impl Orchestrator {
                     host,
                     start: Vec::new(),
                     stop,
+                    term: self.term,
                 },
             )
             .await;
@@ -994,6 +1240,9 @@ impl Orchestrator {
             group_lag: self.group_lag(),
             fake_loss: self.fake_loss,
             retired_groups: self.retired.iter().copied().collect(),
+            term: self.term,
+            draining_groups: self.draining_groups().into_iter().collect(),
+            draining_spatial: self.draining_spatial.iter().copied().collect(),
         }
     }
 
@@ -1015,7 +1264,59 @@ pub async fn run(
     spatial: u32,
     store: Option<Arc<dyn Store>>,
 ) -> Result<()> {
+    let mut shutdown = Shutdown::listen()?;
     stats::spawn_reporter(nats.clone(), "orchestrator", 0);
+    if !store.as_ref().is_some_and(|s| s.supports_control_lease()) {
+        return run_leader(nats, config, groups, spatial, store, None, &mut shutdown).await;
+    }
+    let shared = store.as_ref().expect("leadership store");
+    loop {
+        let lease = tokio::select! {
+            signal = shutdown.wait() => {
+                signal?;
+                return Ok(());
+            }
+            attempt = shared.try_control_lease() => attempt,
+        };
+        match lease {
+            Ok(Some(lease)) => {
+                match run_leader(
+                    nats.clone(),
+                    config,
+                    groups,
+                    spatial,
+                    store.clone(),
+                    Some(lease),
+                    &mut shutdown,
+                )
+                .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(err) => warn!(%err, "active orchestrator stopped, retrying leadership"),
+                }
+            }
+            Ok(None) => {}
+            Err(err) => warn!(%err, "orchestrator leadership unavailable"),
+        }
+        tokio::select! {
+            signal = shutdown.wait() => {
+                signal?;
+                return Ok(());
+            }
+            _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+        }
+    }
+}
+
+async fn run_leader(
+    nats: async_nats::Client,
+    config: WorldConfig,
+    groups: u32,
+    spatial: u32,
+    store: Option<Arc<dyn Store>>,
+    lease: Option<Box<dyn ControlLease>>,
+    shutdown: &mut Shutdown,
+) -> Result<()> {
     let mut heartbeats = bus::subscribe::<Heartbeat>(&nats, HEARTBEATS).await?;
     let mut debug = bus::subscribe::<DebugCommand>(&nats, DEBUG_COMMANDS).await?;
     let mut joins = bus::subscribe::<JoinRequest>(&nats, JOINS).await?;
@@ -1031,12 +1332,20 @@ pub async fn run(
         groups: BTreeMap::new(),
         spatial: BTreeMap::new(),
         hosts: BTreeMap::new(),
+        draining_hosts: BTreeSet::new(),
+        draining_spatial: BTreeSet::new(),
         starting: BTreeMap::new(),
         stopped: BTreeMap::new(),
         retired: BTreeSet::new(),
         idle_since: BTreeMap::new(),
         current: None,
         version: 0,
+        term: 0,
+        lease,
+        checkpoint_dirty: false,
+        confirmed_spawns: BTreeMap::new(),
+        unconfirmed_placements: BTreeMap::new(),
+        last_place_retry: Instant::now(),
         members: BTreeMap::new(),
         moves_sent: BTreeMap::new(),
         placements: BTreeMap::new(),
@@ -1060,11 +1369,23 @@ pub async fn run(
         recovery: Recovery::default(),
         held_spawns: Vec::new(),
     };
+    if let Some(lease) = &o.lease {
+        let previous = lease.read().await?;
+        o.restore_control(
+            previous
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default(),
+            Instant::now(),
+        );
+        o.checkpoint().await?;
+    }
     bus::set_binary(o.binary_bus);
     let (index_tx, mut index_rx) = tokio::sync::mpsc::unbounded_channel();
     let (lookup_tx, mut lookup_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut last_cleanup = Instant::now();
     let mut last_publish = Instant::now();
+    let mut last_lease_check = Instant::now();
     let started = Instant::now();
     let mut interval = tokio::time::interval(Duration::from_millis(250));
     info!(
@@ -1076,6 +1397,12 @@ pub async fn run(
     loop {
         let mut regroup = false;
         tokio::select! {
+            signal = shutdown.wait() => {
+                signal?;
+                o.checkpoint().await?;
+                nats.flush().await?;
+                return Ok(());
+            }
             Some(hb) = heartbeats.recv() => o.heartbeat(hb),
             Some(join) = joins.recv() => o.join(join),
             Some(cmd) = group_commands.recv() => {
@@ -1083,12 +1410,18 @@ pub async fn run(
                     o.player_left(id);
                 }
             }
-            Some(request) = spawns.recv() => o.spawn(request).await,
-            Some(index) = index_rx.recv() => o.saved_listed(index).await,
-            Some(lookup) = lookup_rx.recv() => o.found_lost(lookup).await,
+            Some(request) = spawns.recv() => {
+                if started.elapsed() >= TAKEOVER_GRACE || o.term == 0 {
+                    o.spawn(request).await?;
+                }
+            },
+            Some(index) = index_rx.recv() => o.saved_listed(index).await?,
+            Some(lookup) = lookup_rx.recv() => o.found_lost(lookup).await?,
             Some(request) = id_requests.recv() => {
                 o.gateways.insert(request.gateway, Instant::now());
-                if let Some(ids) = o.player_ids.request(&request, started.elapsed() >= ID_GRACE) {
+                let ready = started.elapsed() >= if o.term > 1 { TAKEOVER_GRACE } else { ID_GRACE };
+                if let Some(ids) = o.player_ids.request(&request, ready) {
+                    o.checkpoint().await?;
                     bus::publish(&nats, gateway_ids_subject(request.gateway), &ids).await;
                 }
             }
@@ -1125,7 +1458,42 @@ pub async fn run(
         }
 
         let now = Instant::now();
+        if let Some(lease) = &o.lease {
+            if now.duration_since(last_lease_check) >= Duration::from_millis(250) {
+                lease.check().await?;
+                last_lease_check = now;
+            }
+            if started.elapsed() < TAKEOVER_GRACE {
+                continue;
+            }
+        }
         o.reap_groups(now);
+        if started.elapsed() >= PROCESS_TIMEOUT {
+            o.retired.extend(
+                o.unconfirmed_placements
+                    .values()
+                    .map(|(group, _)| *group)
+                    .filter(|group| !o.groups.contains_key(group)),
+            );
+            let lost_loads: Vec<_> = o
+                .pending_loads
+                .iter()
+                .filter(|(_, load)| !o.groups.contains_key(&load.group))
+                .map(|(&id, _)| id)
+                .collect();
+            if !lost_loads.is_empty() {
+                o.checkpoint_dirty = true;
+                o.recovery.after = Some(now);
+                for id in lost_loads {
+                    o.pending_loads.remove(&id);
+                    if id >= SPAWNED_ID_START {
+                        o.recovery.lost.insert(id, Lost::Spawned);
+                    } else if let Some(player) = o.players.get(&id) {
+                        o.recovery.lost.insert(id, Lost::Player(*player));
+                    }
+                }
+            }
+        }
         o.placements
             .retain(|_, (_, placed)| now.duration_since(*placed) < PROCESS_TIMEOUT * 2);
         o.drop_stopped_gateways(now).await;
@@ -1142,6 +1510,9 @@ pub async fn run(
             alive
         });
 
+        o.draining_hosts.retain(|id| o.hosts.contains_key(id));
+        o.draining_spatial.retain(|id| o.spatial.contains_key(id));
+
         // Give group processes a moment to register at startup before asking for more groups
         // (each process brings its first group along).
         if started.elapsed() >= Duration::from_secs(3) {
@@ -1149,7 +1520,7 @@ pub async fn run(
         }
         // While new groups are still starting, keep the groups in use as they are: re-split
         // entities once, when they're all up, rather than once per group as each arrives.
-        let groups = if o.starting.is_empty() {
+        let groups = if o.starting.is_empty() || !o.draining_hosts.is_empty() {
             o.active_groups()
         } else {
             let live = &o.groups;
@@ -1178,6 +1549,15 @@ pub async fn run(
                 || cur.group_lag != o.group_lag()
                 || cur.fake_loss != o.fake_loss
                 || cur.retired_groups.len() != o.retired.len()
+                || cur.term != o.term
+                || cur.draining_groups.iter().copied().collect::<BTreeSet<_>>()
+                    != o.draining_groups()
+                || cur
+                    .draining_spatial
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    != o.draining_spatial
         });
         if changed || running_changed {
             if changed {
@@ -1187,6 +1567,7 @@ pub async fn run(
                 info!(version = o.version, groups = ?names(&groups), spatial = ?names(&spatial), "new assignment");
             }
             o.current = Some(o.assignment(groups.clone(), spatial));
+            o.checkpoint().await?;
         }
         if let Some(cur) = &o.current {
             // Republish every second too, so processes that start later catch up.
@@ -1200,7 +1581,7 @@ pub async fn run(
         }
 
         o.stop_idle(&groups).await;
-        o.load_saved(started, &index_tx).await;
+        o.load_saved(started, &index_tx).await?;
         o.retry_loads(now).await;
         o.probe_lost(now, &lookup_tx);
         if let Some(store) = o.store.clone() {
@@ -1213,7 +1594,19 @@ pub async fn run(
                 });
             }
         }
-        o.place_joins().await;
+        o.place_joins().await?;
+        if !o.held_spawns.is_empty()
+            && !o.groups_accepting_entities().is_empty()
+            && !matches!(o.loading, Loading::Unread(_) | Loading::Reading)
+        {
+            for request in std::mem::take(&mut o.held_spawns) {
+                o.spawn(request).await?;
+            }
+        }
+        o.retry_placements(now).await?;
+        if o.checkpoint_dirty {
+            o.checkpoint().await?;
+        }
         // Re-split everyone when the groups in use change (or on request); otherwise just make
         // sure nobody is left in a group out of use.
         o.rebalance((changed && groups_changed) || regroup).await;

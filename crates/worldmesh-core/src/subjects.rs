@@ -17,6 +17,11 @@ pub const PLAYER_IDS: &str = "control.player_ids";
 /// Groups -> orchestrator: the game spawned entities (the orchestrator gives ids, picks groups).
 pub const SPAWNS: &str = "control.spawns";
 
+/// Orchestrator -> group: the spawn request has been recorded.
+pub fn spawn_receipt_subject(group: u32) -> String {
+    format!("control.spawns.{group}.receipt")
+}
+
 /// Gateway -> every gateway: an account is playing on the gateway that published it, so any
 /// other gateway holding that account's session lets it go.
 pub const PLAYERS_BACK: &str = "gateway.all.back";

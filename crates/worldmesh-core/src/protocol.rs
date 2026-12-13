@@ -255,6 +255,15 @@ pub struct Assignment {
     /// Groups whose heartbeat expired. Old reports and handoffs from them are discarded.
     #[serde(default)]
     pub retired_groups: Vec<GroupId>,
+    /// The term of the active orchestrator, zero for a standalone orchestrator.
+    #[serde(default)]
+    pub term: u64,
+    /// Groups finishing a handoff during planned shutdown.
+    #[serde(default)]
+    pub draining_groups: Vec<GroupId>,
+    /// Cells still forwarding messages from their previous assignment.
+    #[serde(default)]
+    pub draining_spatial: Vec<GroupId>,
 }
 
 /// Every server process -> gateways (-> players), once a second.
@@ -338,6 +347,12 @@ pub struct Heartbeat {
     /// Group processes: the groups they run.
     #[serde(default)]
     pub groups: Vec<GroupId>,
+    /// A group host or Spatial Layer Cell that is preparing to exit.
+    #[serde(default)]
+    pub draining: bool,
+    /// A drained host or cell has finished its work and is exiting.
+    #[serde(default)]
+    pub departed: bool,
 }
 
 /// Orchestrator -> one group process: start these groups, stop these.
@@ -348,6 +363,8 @@ pub struct HostCommand {
     pub start: Vec<GroupId>,
     #[serde(default)]
     pub stop: Vec<GroupId>,
+    #[serde(default)]
+    pub term: u64,
 }
 
 /// Gateway -> orchestrator: debug panel commands.
@@ -423,6 +440,14 @@ pub struct PlayerIds {
 pub struct SpawnRequest {
     pub from_group: GroupId,
     pub entities: Vec<NewEntity>,
+    /// The sending group's tick for this batch. Zero identifies a legacy one-shot request.
+    #[serde(default)]
+    pub tick: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpawnReceipt {
+    pub tick: u64,
 }
 
 /// Orchestrator or gateway -> groups, on one shared subject.
@@ -432,6 +457,8 @@ pub struct GroupCommand {
     pub to: Option<GroupId>,
     #[serde(flatten)]
     pub kind: GroupCommandKind,
+    #[serde(default)]
+    pub term: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

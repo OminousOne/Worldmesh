@@ -39,15 +39,17 @@ use worldmesh_core::config::WorldConfig;
 use worldmesh_core::protocol::{
     AckTo, Acks, Address, Assignment, BusKind, BusMsg, DebugReport, EntityId, Envelope, EventAt,
     Facts, GroupCommand, GroupCommandKind, GroupId, GroupReport, Heartbeat, HostCommand, Kind,
-    NewEntity, ProcessStats, Reported, Seen, SenseAnswers, SenseQuery, SpawnRequest, StreamKind,
-    StreamMsg,
+    NewEntity, ProcessStats, Reported, Seen, SenseAnswers, SenseQuery, SpawnReceipt, SpawnRequest,
+    StreamKind, StreamMsg,
 };
 use worldmesh_core::reliable::{too_old, Handled, Target, Unconfirmed};
 use worldmesh_core::subjects::{
     entity_subject, group_acks_subject, group_inbox_subject, group_senses_subject,
-    random_process_id, spatial_inbox_subject, spatial_reports_subject, ASSIGNMENTS, BROADCAST,
-    DEBUG_REPORTS, GROUP_COMMANDS, HEARTBEATS, HOST_COMMANDS, SPAWNS, STATS,
+    random_process_id, spatial_inbox_subject, spatial_reports_subject, spawn_receipt_subject,
+    ASSIGNMENTS, BROADCAST, DEBUG_REPORTS, GROUP_COMMANDS, HEARTBEATS, HOST_COMMANDS, SPAWNS,
+    STATS,
 };
+use worldmesh_core::shutdown::Shutdown;
 use worldmesh_core::{bus, stats, time};
 use worldmesh_store::transactions::{Decision, Exchange, Transaction, Vote};
 use worldmesh_store::{Change, SavedEntity, Saver, Store};
@@ -90,6 +92,19 @@ pub struct Counters {
 /// One entity's latest spatial query results: (tick of the positions, what it saw).
 type SenseRound = (u64, Vec<Seen>);
 
+struct Moved {
+    owner: GroupId,
+    previous_group: GroupId,
+    until: u64,
+    x: f32,
+    y: f32,
+}
+
+/// Area actions forwarded by a Spatial Layer Cell are still ordinary area deliveries.
+fn forwarded_by_group(env: &Envelope) -> Option<GroupId> {
+    (env.hops > 0 && !worldmesh_core::subjects::is_spatial_id(env.via)).then_some(env.via)
+}
+
 /// One Server Entity Group's world: its entities and everything in flight for them.
 pub struct GroupWorld {
     pub group_id: GroupId,
@@ -101,6 +116,7 @@ pub struct GroupWorld {
     spatial: Vec<GroupId>,
     /// Groups in use: each confirms an action sent to everyone.
     groups: Vec<GroupId>,
+    term: u64,
     retired_groups: BTreeSet<GroupId>,
     /// The tick being simulated.
     now: u64,
@@ -109,8 +125,12 @@ pub struct GroupWorld {
     schedule: BTreeMap<EntityId, Schedule>,
     /// Players who disconnected. Late handoffs and spawns for them are dropped.
     left: BTreeSet<EntityId>,
-    /// Entities handed off recently: (new group, until this tick). Envelopes for them are forwarded.
-    moved: BTreeMap<EntityId, (GroupId, u64)>,
+    /// Entities handed off recently. Envelopes for them are forwarded.
+    moved: BTreeMap<EntityId, Moved>,
+    /// Area and broadcast actions that arrived after a release, waiting for its confirmation.
+    handoff_actions: Vec<Envelope>,
+    forwarded_actions: Unconfirmed,
+    forwarded_seen: Handled<(EntityId, u64)>,
     /// Each entity's latest spatial query results: (tick of the positions, what it saw).
     senses: BTreeMap<EntityId, SenseRound>,
     /// Questions asked this tick, sent with the reports.
@@ -157,12 +177,16 @@ impl GroupWorld {
             owners: None,
             spatial: Vec::new(),
             groups: Vec::new(),
+            term: 0,
             retired_groups: BTreeSet::new(),
             now: 0,
             entities: BTreeMap::new(),
             schedule: BTreeMap::new(),
             left: BTreeSet::new(),
             moved: BTreeMap::new(),
+            handoff_actions: Vec::new(),
+            forwarded_actions: Unconfirmed::default(),
+            forwarded_seen: Handled::default(),
             senses: BTreeMap::new(),
             queries: Vec::new(),
             releases: Vec::new(),
@@ -356,15 +380,21 @@ impl GroupWorld {
         self.owners = Some(assignment.owners.clone());
         self.spatial = assignment.spatial.clone();
         self.groups = assignment.groups.clone();
+        self.groups
+            .extend(assignment.draining_groups.iter().copied());
+        self.groups.sort_unstable();
+        self.groups.dedup();
+        self.term = assignment.term;
         self.retired_groups = assignment.retired_groups.iter().copied().collect();
         self.releases
             .retain(|(_, to)| !self.retired_groups.contains(to));
         self.handing_off
             .retain_confirmers(|id| !self.retired_groups.contains(&id));
-        // Groups and cells taken out of use won't confirm anything any more.
-        let (groups, spatial) = (&self.groups, &self.spatial);
+        // A draining group or cell can still confirm work it received before the switch.
         self.sent
-            .retain_confirmers(|id| groups.contains(&id) || spatial.contains(&id));
+            .retain_confirmers(|id| !self.retired_groups.contains(&id));
+        self.forwarded_actions
+            .retain_confirmers(|id| !self.retired_groups.contains(&id));
     }
 
     /// The Spatial Layer Cell whose area (x, y) is in.
@@ -414,13 +444,16 @@ impl GroupWorld {
 
     /// A command from the orchestrator (or, for leaves, the gateway).
     pub fn command(&mut self, cmd: GroupCommand) {
-        if cmd.to.is_some_and(|to| to != self.group_id) {
+        if (cmd.term != 0 && cmd.term < self.term) || cmd.to.is_some_and(|to| to != self.group_id) {
             return;
         }
         match cmd.kind {
             GroupCommandKind::Spawn { entities } => {
                 for n in entities {
-                    if self.left.contains(&n.id) || self.entities.contains_key(&n.id) {
+                    if self.left.contains(&n.id)
+                        || self.entities.contains_key(&n.id)
+                        || self.moved.contains_key(&n.id)
+                    {
                         continue;
                     }
                     let Some(entity) = self
@@ -601,7 +634,7 @@ impl GroupWorld {
                     && self.handoffs_seen.first(key, self.now.max(env.from.tick))
                 {
                     let bytes = entity.clone();
-                    self.receive_handoff(&bytes);
+                    self.receive_handoff(&bytes, env.from.group);
                 }
                 // A copy (ours got lost, or the confirmation did) is confirmed again.
                 if let Some(to) = env.ack {
@@ -634,7 +667,7 @@ impl GroupWorld {
         }
     }
 
-    fn receive_handoff(&mut self, bytes: &[u8]) {
+    fn receive_handoff(&mut self, bytes: &[u8], previous_group: GroupId) {
         let Some(mut record) = Record::decode(&self.rules, bytes) else {
             return;
         };
@@ -651,6 +684,7 @@ impl GroupWorld {
             self.schedule_input(id, at_tick, sub, seq, input.into_vec());
         }
         self.moved.remove(&id);
+        record.meta.previous_group = previous_group;
         self.entities.insert(id, record);
     }
 
@@ -658,6 +692,7 @@ impl GroupWorld {
     pub fn receive_acks(&mut self, acks: Acks) {
         for key in acks.envelopes {
             self.sent.confirm(acks.by, key);
+            self.forwarded_actions.confirm(acks.by, key);
         }
         for key in acks.handoffs {
             self.handing_off.confirm(acks.by, key);
@@ -718,17 +753,18 @@ impl GroupWorld {
     pub fn step(&mut self, tick: u64) {
         self.now = tick;
         self.deliver_envelopes(tick);
+        self.forward_handoff_actions(tick);
         self.tick_entities(tick);
         self.resend(tick);
         self.check_saves(tick);
         // Keep forwarding for a handed-off entity until its new group confirms it, and a
         // while after.
         let (handing_off, forward_for) = (&self.handing_off, time::ticks_in(FORWARD_FOR_MS));
-        self.moved.retain(|&id, (_, until)| {
+        self.moved.retain(|&id, moved| {
             if handing_off.any_from(id) {
-                *until = (*until).max(tick + forward_for);
+                moved.until = moved.until.max(tick + forward_for);
             }
-            *until >= tick
+            moved.until >= tick
         });
         let ttl = time::ticks_in(SENSE_TTL_MS);
         self.senses.retain(|_, (t, _)| *t + ttl >= tick);
@@ -743,6 +779,15 @@ impl GroupWorld {
                 from = env.from.id,
                 seq = env.seq,
                 "a sure action was never confirmed"
+            );
+        }
+        let due = self.forwarded_actions.due(tick);
+        self.outbox.extend(due.resend);
+        for env in due.lost {
+            debug!(
+                from = env.from.id,
+                seq = env.seq,
+                "a forwarded area action was never confirmed"
             );
         }
         let due = self.handing_off.due(tick);
@@ -923,7 +968,7 @@ impl GroupWorld {
 
     /// An envelope for an entity that isn't here: pass it to the new group if it just left.
     fn forward(&mut self, id: EntityId, mut env: Envelope) {
-        let Some(&(owner, _)) = self.moved.get(&id) else {
+        let Some(moved) = self.moved.get(&id) else {
             return;
         }; // gone for good
         if env.hops >= MAX_HOPS {
@@ -932,7 +977,62 @@ impl GroupWorld {
         self.counters.actions_forwarded += 1;
         env.hops += 1;
         env.via = self.group_id;
-        self.outbox.push((group_inbox_subject(owner), env));
+        self.outbox.push((group_inbox_subject(moved.owner), env));
+    }
+
+    fn moved_targets(&self, env: &Envelope) -> impl Iterator<Item = (EntityId, GroupId)> + '_ {
+        let to = env.to;
+        let sender = env.from.id;
+        let forwarded_from = forwarded_by_group(env);
+        self.moved.iter().filter_map(move |(&id, moved)| {
+            let inside = match to {
+                Address::Area { x, y, r } => id != sender && distance(x, y, moved.x, moved.y) <= r,
+                Address::Everyone => true,
+                _ => false,
+            };
+            (inside
+                && !self.retired_groups.contains(&moved.owner)
+                && forwarded_from.is_none_or(|from| moved.previous_group == from))
+            .then_some((id, moved.owner))
+        })
+    }
+
+    fn queue_handoff_action(&mut self, env: Envelope, tick: u64) {
+        if env.hops < MAX_HOPS
+            && self.moved_targets(&env).next().is_some()
+            && (env.ack.is_none() || self.forwarded_seen.first(env.key(), tick))
+        {
+            self.handoff_actions.push(env);
+        }
+    }
+
+    fn forward_handoff_actions(&mut self, tick: u64) {
+        for mut env in std::mem::take(&mut self.handoff_actions) {
+            let mut owners = BTreeSet::new();
+            let mut waiting = false;
+            for (id, owner) in self.moved_targets(&env) {
+                owners.insert(owner);
+                waiting |= self.handing_off.any_from(id);
+            }
+            if waiting && !too_old(env.from.tick, tick) {
+                // A receiver that has not taken the record yet could confirm the area
+                // action without applying it to that entity.
+                self.handoff_actions.push(env);
+                continue;
+            }
+            env.via = self.group_id;
+            env.hops += 1;
+            if env.ack.is_some() {
+                env.ack = Some(AckTo::Group(self.group_id));
+                env.resends = 0;
+                let targets = owners.iter().map(|&g| Target::inbox(g)).collect();
+                self.forwarded_actions.track(&env, targets, tick);
+            }
+            self.counters.actions_forwarded += owners.len() as u64;
+            for owner in owners {
+                self.outbox.push((group_inbox_subject(owner), env.clone()));
+            }
+        }
     }
 
     /// Envelopes arrived since last tick, in a fixed order: (tick sent, sender, number).
@@ -970,6 +1070,8 @@ impl GroupWorld {
                         .values()
                         .filter(|rec| {
                             rec.entity.id != env.from.id
+                                && forwarded_by_group(&env)
+                                    .is_none_or(|from| rec.meta.previous_group == from)
                                 && distance(x, y, rec.entity.x, rec.entity.y) <= r
                         })
                         .map(|rec| rec.entity.id)
@@ -977,16 +1079,26 @@ impl GroupWorld {
                     for id in inside {
                         self.deliver_to(id, &env, tick);
                     }
+                    self.queue_handoff_action(env, tick);
                 }
                 (Address::Everyone, Kind::Action { .. }) => {
                     self.confirm(&env);
                     if stale {
                         continue;
                     }
-                    let ids: Vec<EntityId> = self.entities.keys().copied().collect();
+                    let ids: Vec<EntityId> = self
+                        .entities
+                        .iter()
+                        .filter(|(_, rec)| {
+                            forwarded_by_group(&env)
+                                .is_none_or(|from| rec.meta.previous_group == from)
+                        })
+                        .map(|(&id, _)| id)
+                        .collect();
                     for id in ids {
                         self.deliver_to(id, &env, tick);
                     }
+                    self.queue_handoff_action(env, tick);
                 }
                 _ => {}
             }
@@ -1099,7 +1211,10 @@ impl GroupWorld {
 
     /// Sure actions and handoffs still waiting for a confirmation.
     pub fn unconfirmed(&self) -> usize {
-        self.sent.len() + self.handing_off.len()
+        self.sent.len()
+            + self.handing_off.len()
+            + self.forwarded_actions.len()
+            + self.handoff_actions.len()
     }
 
     /// Entities the game spawned, for the orchestrator to place.
@@ -1184,10 +1299,18 @@ impl GroupWorld {
                     .collect();
             }
             self.senses.remove(&id);
-            self.moved
-                .insert(id, (to, tick + time::ticks_in(FORWARD_FOR_MS)));
             self.counters.handoffs += 1;
             let e = &record.entity;
+            self.moved.insert(
+                id,
+                Moved {
+                    owner: to,
+                    previous_group: record.meta.previous_group,
+                    until: tick + time::ticks_in(FORWARD_FOR_MS),
+                    x: e.x,
+                    y: e.y,
+                },
+            );
             let from = Facts {
                 id,
                 group: self.group_id,
@@ -1338,6 +1461,9 @@ struct Runner {
     broadcast: UnboundedReceiver<(Instant, Envelope)>,
     acks: UnboundedReceiver<(Instant, Acks)>,
     senses: UnboundedReceiver<(Instant, SenseAnswers)>,
+    spawn_receipts: UnboundedReceiver<SpawnReceipt>,
+    spawns: VecDeque<SpawnRequest>,
+    last_spawn_attempt: u64,
     /// One subject per entity it simulates (or just handed off); dropping a receiver unsubscribes.
     entity_subs: BTreeMap<EntityId, UnboundedReceiver<(Instant, Envelope)>>,
     /// Fake network lag (debug): everything this group receives and sends is held back this long.
@@ -1386,6 +1512,7 @@ impl Runner {
         let broadcast = bus::subscribe_timed::<Envelope>(nats, BROADCAST).await?;
         let acks = bus::subscribe_timed::<Acks>(nats, &group_acks_subject(id)).await?;
         let senses = bus::subscribe_timed::<SenseAnswers>(nats, &group_senses_subject(id)).await?;
+        let spawn_receipts = bus::subscribe(nats, &spawn_receipt_subject(id)).await?;
         bus::publish(nats, HEARTBEATS.to_string(), &world.heartbeat()).await;
         // Sends held-back messages when they're due; ends when the runner is dropped.
         let (delayed, mut due) =
@@ -1404,6 +1531,9 @@ impl Runner {
             broadcast,
             acks,
             senses,
+            spawn_receipts,
+            spawns: VecDeque::new(),
+            last_spawn_attempt: 0,
             entity_subs: BTreeMap::new(),
             lag,
             received: LagQueue::default(),
@@ -1414,6 +1544,15 @@ impl Runner {
             loaded: tokio::sync::mpsc::unbounded_channel(),
             transactions: None,
         })
+    }
+
+    fn drained(&self) -> bool {
+        self.world.entity_count() == 0
+            && self.world.unconfirmed() == 0
+            && self.world.moved.is_empty()
+            && self.spawns.is_empty()
+            && self.loading.is_empty()
+            && !self.lagging()
     }
 
     fn lagging(&self) -> bool {
@@ -1589,15 +1728,29 @@ impl Runner {
         for (subject, acks) in self.world.take_acks() {
             out.push((subject, bus::encode_now(&acks)));
         }
-        let spawns = self.world.take_spawns();
-        if !spawns.is_empty() {
-            out.push((
-                SPAWNS.to_string(),
-                bus::encode_now(&SpawnRequest {
-                    from_group: id,
-                    entities: spawns,
-                }),
-            ));
+        while let Ok(receipt) = self.spawn_receipts.try_recv() {
+            if self
+                .spawns
+                .front()
+                .is_some_and(|request| request.tick == receipt.tick)
+            {
+                self.spawns.pop_front();
+                self.last_spawn_attempt = 0;
+            }
+        }
+        let entities = self.world.take_spawns();
+        if !entities.is_empty() {
+            self.spawns.push_back(SpawnRequest {
+                from_group: id,
+                entities,
+                tick,
+            });
+        }
+        if let Some(request) = self.spawns.front() {
+            if tick.saturating_sub(self.last_spawn_attempt) >= time::ticks_in(400) {
+                out.push((SPAWNS.to_string(), bus::encode_now(request)));
+                self.last_spawn_attempt = tick;
+            }
         }
         for (subject, payload) in out {
             if let Some(payload) = payload {
@@ -1649,6 +1802,7 @@ pub async fn run(
     first_group: Option<GroupId>,
     saving: Option<Saving>,
 ) -> Result<()> {
+    let mut shutdown = Shutdown::listen()?;
     let host_id = random_process_id(false);
     let first = first_group
         .filter(|&id| id != 0 && !worldmesh_core::subjects::is_spatial_id(id))
@@ -1669,21 +1823,41 @@ pub async fn run(
         tick_ms = time::tick_ms(),
         "group process running"
     );
-    let heartbeat = |runners: &BTreeMap<GroupId, Runner>| Heartbeat {
+    let heartbeat = |runners: &BTreeMap<GroupId, Runner>, draining, departed| Heartbeat {
         role: "host".into(),
         id: host_id,
         groups: runners.keys().copied().collect(),
+        draining,
+        departed,
         ..Heartbeat::default()
     };
-    bus::publish(&nats, HEARTBEATS.to_string(), &heartbeat(&runners)).await;
+    bus::publish(
+        &nats,
+        HEARTBEATS.to_string(),
+        &heartbeat(&runners, false, false),
+    )
+    .await;
     let mut last_stats = Instant::now();
+    let mut draining = false;
+    let mut stopping = BTreeSet::new();
 
     loop {
-        tokio::time::sleep(time::until_next_tick()).await;
+        tokio::select! {
+            signal = shutdown.wait(), if !draining => {
+                signal?;
+                draining = true;
+                info!(process = format!("{host_id:04x}"), "draining group host");
+                bus::publish(&nats, HEARTBEATS.to_string(), &heartbeat(&runners, true, false)).await;
+            }
+            _ = tokio::time::sleep(time::until_next_tick()) => {}
+        }
         let tick = time::current_tick();
         let started = Instant::now();
 
         while let Ok(a) = assignments.try_recv() {
+            if assignment.as_ref().is_some_and(|last| a.term < last.term) {
+                continue;
+            }
             bus::set_binary(a.binary_bus);
             bus::set_fake_loss(a.fake_loss);
             runners.retain(|id, _| !a.retired_groups.contains(id));
@@ -1702,13 +1876,14 @@ pub async fn run(
             assignment = Some(a);
         }
         while let Ok(cmd) = hosts.try_recv() {
-            if cmd.host != host_id {
+            if cmd.host != host_id || assignment.as_ref().is_some_and(|a| cmd.term < a.term) {
                 continue;
             }
             for id in cmd.start {
-                if assignment
-                    .as_ref()
-                    .is_some_and(|a| a.retired_groups.contains(&id))
+                if draining
+                    || assignment
+                        .as_ref()
+                        .is_some_and(|a| a.retired_groups.contains(&id))
                 {
                     continue;
                 }
@@ -1725,12 +1900,13 @@ pub async fn run(
                     );
                 }
             }
-            for id in cmd.stop {
-                if runners.remove(&id).is_some() {
-                    info!(group = format!("{id:04x}"), "Server Entity Group stopped");
-                }
-            }
-            bus::publish(&nats, HEARTBEATS.to_string(), &heartbeat(&runners)).await;
+            stopping.extend(cmd.stop);
+            bus::publish(
+                &nats,
+                HEARTBEATS.to_string(),
+                &heartbeat(&runners, draining, false),
+            )
+            .await;
         }
         while let Ok((at, cmd)) = commands.try_recv() {
             for r in runners.values_mut() {
@@ -1742,6 +1918,29 @@ pub async fn run(
         for r in runners.values_mut() {
             r.tick(&nats, tick, &mut bus_log, &mut streams).await?;
         }
+        runners.retain(|id, runner| !stopping.contains(id) || !runner.drained());
+        stopping.retain(|id| runners.contains_key(id));
+        if draining
+            && assignment.as_ref().is_some_and(|a| {
+                runners
+                    .keys()
+                    .all(|id| a.draining_groups.contains(id) || !a.groups.contains(id))
+            })
+            && runners.values().all(Runner::drained)
+        {
+            if let Some(saving) = &saving {
+                saving.saver.flush().await?;
+            }
+            bus::publish(
+                &nats,
+                HEARTBEATS.to_string(),
+                &heartbeat(&runners, true, true),
+            )
+            .await;
+            nats.flush().await?;
+            info!(process = format!("{host_id:04x}"), "group host drained");
+            return Ok(());
+        }
         let report = DebugReport {
             from: host_id,
             tick,
@@ -1751,7 +1950,12 @@ pub async fn run(
         bus::publish(&nats, DEBUG_REPORTS.to_string(), &report).await;
 
         if tick.is_multiple_of(time::ticks_in(500)) {
-            bus::publish(&nats, HEARTBEATS.to_string(), &heartbeat(&runners)).await;
+            bus::publish(
+                &nats,
+                HEARTBEATS.to_string(),
+                &heartbeat(&runners, draining, false),
+            )
+            .await;
         }
         // Each group's own numbers, once a second (the process's CPU and memory come from the
         // reporter spawned above).

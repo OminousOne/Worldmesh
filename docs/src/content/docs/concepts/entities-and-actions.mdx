@@ -49,7 +49,7 @@ The target runs every handler registered for that action, in its own group, in t
 
 ### Normally the next tick
 
-Actions normally land the tick after they were sent, even when the target is on another machine or moving between groups. Delayed messages take effect when they arrive. A participant waiting on a transaction holds its actions until the transaction settles.
+Actions normally land the tick after they were sent, even when the target is on another machine or moving between groups. Delayed messages take effect when they arrive. During a handoff, area actions that reach the old group follow its entities after the new group confirms it has them. A participant waiting on a transaction holds its actions until the transaction settles.
 
 <ActionTrip />
 

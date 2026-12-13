@@ -9,6 +9,7 @@ pub mod codec;
 pub mod config;
 pub mod protocol;
 pub mod reliable;
+pub mod shutdown;
 pub mod stats;
 pub mod subjects;
 pub mod time;

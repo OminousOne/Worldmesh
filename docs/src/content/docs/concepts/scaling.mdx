@@ -49,4 +49,6 @@ Cells own equal runs of chunks along a Hilbert curve, so each cell's area is com
 - A **cell** that stops is dropped, and its area is re-split among the rest.
 - A **gateway** that stops is noticed within 3 seconds, and the orchestrator removes its players' entities. They reconnect, through it or any other gateway.
 
+With shared Postgres, an orchestrator standby takes over placement and assignments when the active orchestrator exits. For planned shutdowns, [roll one process at a time](/Worldmesh/guides/deployment/#rolling-restarts).
+
 See [Recovering from a group crash](/Worldmesh/concepts/saving/#recovering-from-a-group-crash) for checkpoint and transaction behavior.

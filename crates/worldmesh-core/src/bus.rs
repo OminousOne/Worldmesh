@@ -404,16 +404,19 @@ mod tests {
             }],
         });
         round_trip(&GroupCommand {
+            term: 0,
             to: Some(3),
             kind: GroupCommandKind::Leave { id: 4 },
         });
         round_trip(&GroupCommand {
+            term: 0,
             to: None,
             kind: GroupCommandKind::Release {
                 moves: vec![(1, 2), (3, 4)],
             },
         });
         round_trip(&GroupCommand {
+            term: 0,
             to: None,
             kind: GroupCommandKind::Spawn {
                 entities: vec![NewEntity {
@@ -454,6 +457,8 @@ mod tests {
             group_lag: vec![(3, 200)],
             fake_loss: 30,
             retired_groups: vec![6],
+            term: 4,
+            draining_groups: vec![7],
             ..Default::default()
         });
         round_trip(&Acks {
@@ -461,11 +466,19 @@ mod tests {
             envelopes: vec![(5, 1), (5, 2)],
             handoffs: vec![(9, 1000)],
         });
+        round_trip(&SpawnRequest {
+            from_group: 3,
+            entities: vec![],
+            tick: 9,
+        });
+        round_trip(&SpawnReceipt { tick: 9 });
         round_trip(&Heartbeat {
             role: "group".into(),
             id: 3,
             entities: vec![(1, 2.0, 3.0)],
             groups: vec![3, 4],
+            draining: true,
+            departed: false,
         });
     }
 

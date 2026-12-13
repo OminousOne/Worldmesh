@@ -44,6 +44,9 @@ export type Assignment = {
   /** Fake loss (debug): % of envelopes and confirmations every process drops. */
   fake_loss?: number;
   retired_groups?: ProcessId[];
+  term?: number;
+  draining_groups?: ProcessId[];
+  draining_spatial?: ProcessId[];
 };
 
 export type Rate = { msgs: number; bytes: number };
