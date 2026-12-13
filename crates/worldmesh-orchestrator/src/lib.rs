@@ -1281,6 +1281,21 @@ pub async fn run(
     spatial: u32,
     store: Option<Arc<dyn Store>>,
 ) -> Result<()> {
+    bus::with_protocol(
+        &nats,
+        bus::ProtocolRole::Orchestrator,
+        run_orchestrator(nats.clone(), config, groups, spatial, store),
+    )
+    .await
+}
+
+async fn run_orchestrator(
+    nats: async_nats::Client,
+    config: WorldConfig,
+    groups: u32,
+    spatial: u32,
+    store: Option<Arc<dyn Store>>,
+) -> Result<()> {
     let mut shutdown = Shutdown::listen()?;
     stats::spawn_reporter(nats.clone(), "orchestrator", 0);
     if !store.as_ref().is_some_and(|s| s.supports_control_lease()) {

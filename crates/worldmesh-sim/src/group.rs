@@ -1968,6 +1968,20 @@ pub async fn run(
     first_group: Option<GroupId>,
     saving: Option<Saving>,
 ) -> Result<()> {
+    bus::with_protocol(
+        &nats,
+        bus::ProtocolRole::Group,
+        run_host(nats.clone(), rules, first_group, saving),
+    )
+    .await
+}
+
+async fn run_host(
+    nats: async_nats::Client,
+    rules: Arc<Rules>,
+    first_group: Option<GroupId>,
+    saving: Option<Saving>,
+) -> Result<()> {
     let mut shutdown = Shutdown::listen()?;
     let host_id = random_process_id(false);
     let first = first_group

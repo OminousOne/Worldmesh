@@ -264,11 +264,21 @@ mod tests {
                 .connect(servers.clone())
                 .await
                 .unwrap();
+            let wire = worldmesh_core::bus::wire_subject;
+            let _probes = client.subscribe("worldmesh.protocol.*").await.unwrap();
+            let _legacy = client.subscribe("control.stats").await.unwrap();
+            client
+                .publish(format!("worldmesh.protocol.{role}"), Default::default())
+                .await
+                .unwrap();
+            let (publish, subscribe) = (wire(publish), wire(subscribe));
+            let (forbidden_publish, forbidden_subscribe) =
+                (wire(forbidden_publish), wire(forbidden_subscribe));
             let _allowed = client.subscribe(subscribe).await.unwrap();
             client.publish(publish, Default::default()).await.unwrap();
-            let _denied = client.subscribe(forbidden_subscribe).await.unwrap();
+            let _denied = client.subscribe(forbidden_subscribe.clone()).await.unwrap();
             client
-                .publish(forbidden_publish, Default::default())
+                .publish(forbidden_publish.clone(), Default::default())
                 .await
                 .unwrap();
             client.flush().await.unwrap();
@@ -278,7 +288,7 @@ mod tests {
                     .unwrap_or_else(|_| panic!("{role}: no denial for {subject}"))
                     .unwrap();
                 assert!(
-                    error.contains("Permissions Violation") && error.contains(subject),
+                    error.contains("Permissions Violation") && error.contains(&subject),
                     "{role}: {error}"
                 );
             }

@@ -247,6 +247,20 @@ pub async fn run_with_limits(
     options: GatewayOptions,
     limits: GatewayLimits,
 ) -> Result<()> {
+    bus::with_protocol(
+        &nats,
+        bus::ProtocolRole::Gateway,
+        run_gateway(nats.clone(), rules, options, limits),
+    )
+    .await
+}
+
+async fn run_gateway(
+    nats: async_nats::Client,
+    rules: Arc<Rules>,
+    options: GatewayOptions,
+    limits: GatewayLimits,
+) -> Result<()> {
     let mut shutdown = Shutdown::listen()?;
     let drain = Arc::new(Drain::default());
     let mut tasks = tokio::task::JoinSet::new();

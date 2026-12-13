@@ -50,6 +50,8 @@ Groups and cells: manual for now, from the debug panel (Groups +/-, Spatial Laye
 
 Run standby orchestrators on the same NATS bus and `STORE_URL`. The Postgres leadership lock keeps one active. For a rolling restart, start replacement capacity and send `SIGTERM` one process at a time. Group hosts hand off entities and finish outstanding work. Spatial Layer Cells finish forwarding after reassignment. Gateways stop accepting new sockets and wait for existing sockets and reconnect grace periods to finish.
 
+Roll between builds with the same bus protocol version and compatible game registrations. When the bus version changes or you upgrade from an unversioned build, drain and stop the old roles, apply the policy for the new subject namespace, and start all roles on that version. Startup logs identify the peer and local versions if they differ. Docs: `/reference/protocol/#versioning-the-nats-bus`.
+
 ## Saving
 
 With `STORE_URL`, groups write the saved kinds to Postgres (each entity checked every `SAVE_EVERY_MS`, written if it changed; new ones and removals at once) and the orchestrator brings them back about 4 s after the world starts. One database per world; the table `worldmesh_entities` is created on first connect. A crash loses up to one save period of changes. Players' entities are saved if their kind is, but they aren't placed when the world starts: named characters wait for their account to connect. To start fresh, `TRUNCATE worldmesh_entities` before starting (medieval: `docker compose -f examples/medieval/docker-compose.yml down -v`). Docs: `/concepts/saving/`.

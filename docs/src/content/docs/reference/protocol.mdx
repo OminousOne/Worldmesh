@@ -1,6 +1,6 @@
 ---
 title: Wire protocol
-description: The messages between browsers and gateways, as JSON and as compact binary snapshots.
+description: The Worldmesh bus protocol and the messages between browsers and gateways.
 ---
 
 import SnapshotLayout from '../../../components/diagrams/SnapshotLayout.astro';
@@ -106,3 +106,16 @@ Kind, component and message ids index the welcome's `schema`. Components are Mes
 An entity out of view for 5 ticks is listed in `left` (so one that misses a tick mid-handoff doesn't flicker). Your own position is exact because prediction compares it bit for bit; everyone else's is rounded to `1 / pos_scale` tiles.
 
 The format is checked from both ends: a Rust test writes snapshots to `packages/client/test/fixtures/snapshots.json`, and the client's tests decode them.
+
+## Versioning the NATS bus
+
+Worldmesh currently uses bus protocol **1**. Every server role announces its version on a fixed `worldmesh.protocol.<role>` subject and checks for incompatible peers before starting. A starting role exits with the peer and local versions if it finds a mismatch. A running role reports incompatible peers and answers their probes so the new process can exit with the same error.
+
+Simulation, control, and metrics messages use a versioned prefix such as `worldmesh.v1.`. Worldmesh subscribes only to its own prefix, so other versions' messages never reach its payload decoder. At startup it also checks for pre-versioning processes on `control.stats`. Programs using NATS directly can get the wire name of a logical Worldmesh subject with `worldmesh::bus::wire_subject`.
+
+### Compatibility rules
+
+- Keep the bus version for changes that work in both directions between the two builds. Cover both old and new payloads when changing a shared message. MessagePack uses positional fields, so an added field needs a compatible default and support from old readers.
+- Bump `PROTOCOL_VERSION` for incompatible subject, payload, encoding, or delivery changes. Update the NATS permissions in `examples/nats/secure.conf` to match the new namespace. Keep startup announcements readable across versions.
+- Keep game registrations and tick settings compatible across all roles. Component, message, and kind IDs depend on registration order.
+- Apply browser snapshot compatibility and saved-data migration rules to those formats separately.

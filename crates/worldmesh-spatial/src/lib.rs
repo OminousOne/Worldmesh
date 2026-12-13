@@ -551,6 +551,19 @@ pub async fn run(
     config: WorldConfig,
     spatial_id: Option<GroupId>,
 ) -> Result<()> {
+    bus::with_protocol(
+        &nats,
+        bus::ProtocolRole::Spatial,
+        run_cell(nats.clone(), config, spatial_id),
+    )
+    .await
+}
+
+async fn run_cell(
+    nats: async_nats::Client,
+    config: WorldConfig,
+    spatial_id: Option<GroupId>,
+) -> Result<()> {
     let mut shutdown = Shutdown::listen()?;
     let spatial_id = spatial_id
         .map(|id| id | SPATIAL_ID_BIT)

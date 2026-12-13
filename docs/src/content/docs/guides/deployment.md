@@ -51,7 +51,7 @@ NATS_USER=worldmesh-spatial NATS_PASSWORD="$WORLDMESH_NATS_SPATIAL_PASSWORD" my-
 NATS_USER=worldmesh-gateway NATS_PASSWORD="$WORLDMESH_NATS_GATEWAY_PASSWORD" my-game gateway
 ```
 
-With NATS JWT credentials, give each role its own `.creds` file through `NATS_CREDENTIALS_FILE` and apply the same subject permissions to those users. Use the same Worldmesh build for all four roles when moving to the secured policy so their control subjects match. [NATS authentication](https://docs.nats.io/learn/security/authentication-basics)
+With NATS JWT credentials, give each role its own `.creds` file through `NATS_CREDENTIALS_FILE` and apply the same subject permissions to those users. Match the policy's subject prefix to the [bus protocol version](/Worldmesh/reference/protocol/#versioning-the-nats-bus) of the deployed build. [NATS authentication](https://docs.nats.io/learn/security/authentication-basics)
 
 ## Scaling the bus
 
@@ -77,6 +77,8 @@ Start two or more orchestrators on the same NATS bus with the same `STORE_URL`. 
 The active orchestrator records its assignment, player ID allocations, and outstanding placements in Postgres. A standby takes over after the old database session ends, then checks the groups’ heartbeats before replaying pending work. The groups keep simulating while placement waits. Use one orchestrator for a world without Postgres.
 
 ## Rolling restarts
+
+Use rolling restarts for builds with the same [bus protocol version](/Worldmesh/reference/protocol/#versioning-the-nats-bus) and compatible game registrations. When the bus version changes, drain and stop the old roles, apply the new NATS permissions, and start all roles on the new version. Follow the same cutover when upgrading from an unversioned Worldmesh build.
 
 Start replacement capacity before sending `SIGTERM`, and wait for each process to exit before removing the next one.
 

@@ -14,6 +14,9 @@ use tracing::warn;
 
 use crate::stats::{self, Counter};
 
+mod version;
+pub use version::{wire_subject, with_protocol, ProtocolRole, PROTOCOL_VERSION};
+
 /// Encode new messages as MessagePack (true) or JSON (false). Set from every assignment, so
 /// all processes switch together; receivers read either, so the switch never drops anything.
 static BINARY: AtomicBool = AtomicBool::new(true);
@@ -198,7 +201,7 @@ where
     T: DeserializeOwned + Send + 'static,
     U: Send + 'static,
 {
-    let mut sub = nats.subscribe(subject.to_string()).await?;
+    let mut sub = nats.subscribe(wire_subject(subject)).await?;
     let (tx, rx) = mpsc::unbounded_channel();
     let subject = subject.to_string();
     tokio::spawn(async move {
@@ -248,7 +251,7 @@ pub async fn publish_bytes(nats: &async_nats::Client, subject: String, payload: 
     }
     stats::BUS_OUT.add(payload.len());
     OUT_BY_KIND[kind.index()].add(payload.len());
-    if let Err(err) = nats.publish(subject.clone(), payload.into()).await {
+    if let Err(err) = nats.publish(wire_subject(&subject), payload.into()).await {
         warn_dropped(kind, &subject, &format!("publish failed: {err}"));
     }
 }
