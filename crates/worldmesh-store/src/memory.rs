@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
+use crate::transactions::{Decision, Exchange, Transaction};
 use crate::{BoxFuture, Change, EntityId, SavedEntity, Store};
 
 struct Row {
@@ -19,6 +20,7 @@ struct Row {
 #[derive(Default)]
 pub struct MemoryStore {
     rows: Mutex<BTreeMap<EntityId, Row>>,
+    journal: Mutex<BTreeMap<String, Transaction>>,
 }
 
 impl MemoryStore {
@@ -29,7 +31,10 @@ impl MemoryStore {
     }
 
     fn apply(&self, changes: Vec<Change>) {
-        let mut rows = self.rows.lock().unwrap();
+        Self::apply_rows(&mut self.rows.lock().unwrap(), changes);
+    }
+
+    fn apply_rows(rows: &mut BTreeMap<EntityId, Row>, changes: impl IntoIterator<Item = Change>) {
         for c in changes {
             if rows.get(&c.id()).is_some_and(|r| r.tick > c.tick()) {
                 continue;
@@ -83,6 +88,54 @@ impl Store for MemoryStore {
         })
     }
 
+    fn exchange(&self, exchange: Exchange) -> BoxFuture<'_, Result<Vec<Transaction>>> {
+        Box::pin(async move {
+            let mut journal = self.journal.lock().unwrap();
+            let mut rows = self.rows.lock().unwrap();
+            for p in exchange.proposals {
+                journal
+                    .entry(p.id.clone())
+                    .or_insert_with(|| Transaction::new(p));
+            }
+            let mut out = Vec::new();
+            for (id, entry) in journal.iter_mut() {
+                let interested = exchange.watching.contains(id)
+                    || (entry.decision == Decision::Pending
+                        && entry
+                            .proposal
+                            .participants
+                            .iter()
+                            .any(|p| exchange.owned.contains(p)));
+                if interested || entry.proposal.expires <= exchange.tick {
+                    let changes = entry.advance(exchange.tick, &exchange.votes);
+                    if changes
+                        .iter()
+                        .any(|s| rows.get(&s.id).is_some_and(|r| r.tick >= s.tick))
+                    {
+                        entry.abort();
+                    } else {
+                        Self::apply_rows(&mut rows, changes.into_iter().map(Change::Save));
+                    }
+                }
+                if interested {
+                    out.push(entry.clone());
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn abort_pending_transactions(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            for entry in self.journal.lock().unwrap().values_mut() {
+                if entry.decision == Decision::Pending {
+                    entry.abort();
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn describe(&self) -> String {
         "memory".into()
     }
@@ -94,6 +147,8 @@ mod tests {
 
     #[tokio::test]
     async fn behaves_like_a_store() {
-        crate::tests::behaves(&MemoryStore::default()).await;
+        let store = MemoryStore::default();
+        crate::tests::behaves(&store).await;
+        crate::tests::transactions_are_atomic(&store).await;
     }
 }

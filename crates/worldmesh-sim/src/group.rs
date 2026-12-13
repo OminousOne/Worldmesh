@@ -31,6 +31,7 @@ use tracing::{debug, info, warn};
 
 use crate::entity::{Entity, Meta, Record};
 use crate::me::{Incoming, Me, Requests};
+use crate::transaction::{Participant, Prepared, TransactionContext, Transactions};
 use crate::world::Rules;
 use worldmesh_core::config::WorldConfig;
 use worldmesh_core::protocol::{
@@ -46,6 +47,7 @@ use worldmesh_core::subjects::{
     DEBUG_REPORTS, GROUP_COMMANDS, HEARTBEATS, HOST_COMMANDS, SPAWNS, STATS,
 };
 use worldmesh_core::{bus, stats, time};
+use worldmesh_store::transactions::{Decision, Exchange, Transaction, Vote};
 use worldmesh_store::{Change, SavedEntity, Saver, Store};
 
 /// How long the old group keeps forwarding envelopes for an entity it handed off.
@@ -129,6 +131,7 @@ pub struct GroupWorld {
     acks: BTreeMap<AckTo, Acks>,
     /// With a store: check each saved entity once every this many ticks (None: not saving).
     save_every: Option<u64>,
+    transactions: Transactions,
     /// Changes to write to the store.
     saves: Vec<Change>,
     /// Saved entities the orchestrator asked us to bring back, to read from the store.
@@ -167,6 +170,7 @@ impl GroupWorld {
             handoffs_seen: Handled::default(),
             acks: BTreeMap::new(),
             save_every: None,
+            transactions: Transactions::default(),
             saves: Vec::new(),
             loads: Vec::new(),
             events: Vec::new(),
@@ -180,6 +184,111 @@ impl GroupWorld {
     /// save). Changes are collected for [`GroupWorld::take_saves`].
     pub fn set_saving(&mut self, every_ticks: Option<u64>) {
         self.save_every = every_ticks.map(|t| t.max(1));
+    }
+
+    /// Enable transactions when groups share a transaction-capable store.
+    pub fn enable_transactions(&mut self) {
+        self.transactions.enabled = !self.rules.transactions.is_empty();
+    }
+
+    /// Capture work for the shared store without waiting on it on the simulation thread.
+    pub fn transaction_exchange(&mut self, tick: u64) -> Option<Exchange> {
+        self.transactions.enabled.then(|| {
+            self.transactions
+                .exchange(tick, self.entities.keys().copied().collect())
+        })
+    }
+
+    /// A failed round can be sent again, even if the store already received it.
+    pub fn retry_transaction_exchange(&mut self, mut exchange: Exchange) {
+        exchange.proposals.append(&mut self.transactions.proposals);
+        exchange.votes.append(&mut self.transactions.votes);
+        self.transactions.proposals = exchange.proposals;
+        self.transactions.votes = exchange.votes;
+    }
+
+    /// Apply decisions before ordinary game code runs and prepare new proposals.
+    pub fn receive_transactions(&mut self, entries: Vec<Transaction>, tick: u64) {
+        self.now = tick;
+        let mut deliveries = Vec::new();
+        for entry in &entries {
+            let committed = match entry.decision {
+                Decision::Pending => continue,
+                Decision::Committed(at) if tick <= at => continue,
+                Decision::Committed(_) => true,
+                Decision::Aborted => false,
+            };
+            for &id in &entry.proposal.participants {
+                if self
+                    .transactions
+                    .prepared
+                    .get(&id)
+                    .is_none_or(|p| p.proposal != entry.proposal.id)
+                {
+                    continue;
+                }
+                let prepared = self.transactions.prepared.remove(&id).expect("prepared");
+                if let Some(change) = prepared.change.filter(|_| committed) {
+                    let record = self.entities.get_mut(&id).expect("prepared entity");
+                    record.entity = change;
+                    record.meta.saved = content_hash(&record.entity);
+                }
+                if prepared.leave {
+                    self.leave(id);
+                } else {
+                    deliveries.extend(prepared.deliveries.into_iter().map(|env| (id, env)));
+                }
+            }
+        }
+        deliveries.sort_by_key(|(_, env)| (env.from.tick, env.from.id, env.seq));
+        for (id, env) in deliveries {
+            self.apply_delivery(id, &env, tick);
+        }
+        for entry in entries {
+            if entry.decision == Decision::Pending && tick < entry.proposal.expires {
+                self.prepare_transaction(entry, tick);
+            }
+        }
+    }
+
+    fn prepare_transaction(&mut self, entry: Transaction, tick: u64) {
+        let proposal = &entry.proposal;
+        let context = TransactionContext {
+            proposer: proposal.participants[0],
+            participants: &proposal.participants,
+        };
+        for &id in &proposal.participants {
+            let Some(record) = self.entities.get(&id) else {
+                continue;
+            };
+            if self.transactions.prepared.contains_key(&id) {
+                continue;
+            }
+            // The previous owner can still be publishing its writes from that tick.
+            let prepared_at = tick.max(record.meta.last_tick);
+            let mut change = record.entity.clone();
+            let saved = (!entry.prepared(id) && self.rules.kind_saved(change.kind))
+                .then(|| self.rules.transactions.get(proposal.name.as_str()))
+                .flatten()
+                .filter(|(_, handler)| {
+                    handler(&mut Participant(&mut change), &proposal.body, &context)
+                })
+                .and_then(|_| self.rules.to_saved(&change, prepared_at));
+            self.transactions.prepared.insert(
+                id,
+                Prepared {
+                    proposal: proposal.id.clone(),
+                    change: saved.as_ref().map(|_| change),
+                    leave: false,
+                    deliveries: Vec::new(),
+                },
+            );
+            self.transactions.votes.push(Vote {
+                proposal: proposal.id.clone(),
+                participant: id,
+                change: saved,
+            });
+        }
     }
 
     pub fn set_assignment(&mut self, assignment: &Assignment) {
@@ -280,16 +389,24 @@ impl GroupWorld {
                 }
             }
             GroupCommandKind::Leave { id } => {
-                if self.entities.remove(&id).is_some() {
-                    info!(id, "player left");
+                if let Some(prepared) = self.transactions.prepared.get_mut(&id) {
+                    prepared.leave = true;
+                } else {
+                    self.leave(id);
                 }
-                self.schedule.remove(&id);
-                self.senses.remove(&id);
-                self.releases.retain(|(r, _)| *r != id);
-                self.left.insert(id);
             }
             GroupCommandKind::Load { ids } => self.loads.extend(ids),
         }
+    }
+
+    fn leave(&mut self, id: EntityId) {
+        if self.entities.remove(&id).is_some() {
+            info!(id, "player left");
+        }
+        self.schedule.remove(&id);
+        self.senses.remove(&id);
+        self.releases.retain(|(r, _)| *r != id);
+        self.left.insert(id);
     }
 
     /// Saved entities to read from the store (the orchestrator asked us to bring them back),
@@ -344,7 +461,7 @@ impl GroupWorld {
         }
         let rules = self.rules.clone();
         for (&id, r) in self.entities.iter_mut() {
-            if !rules.kind_saved(r.entity.kind) {
+            if !rules.kind_saved(r.entity.kind) || self.transactions.prepared.contains_key(&id) {
                 continue;
             }
             // Never saved: now. Otherwise once a period, each entity on its own tick.
@@ -489,6 +606,9 @@ impl GroupWorld {
     fn take_due_inputs(&mut self, tick: u64) -> BTreeMap<EntityId, Due> {
         let mut due = BTreeMap::new();
         for (&id, inputs) in self.schedule.iter_mut() {
+            if self.transactions.prepared.contains_key(&id) {
+                continue;
+            }
             let later = inputs.split_off(&(tick + 1, 0));
             let now = std::mem::replace(inputs, later);
             if let (Some(newest), Some(r)) = (
@@ -585,10 +705,12 @@ impl GroupWorld {
                 inputs,
                 requests: &mut requests,
                 despawned: &mut despawned,
+                transactions_enabled: self.transactions.enabled,
             };
             f(&mut me);
         }
         if despawned {
+            requests.transactions.clear();
             self.schedule.remove(&id);
             self.senses.remove(&id);
             self.releases.retain(|(r, _)| *r != id);
@@ -611,6 +733,7 @@ impl GroupWorld {
         }
         self.events.extend(requests.events);
         self.spawns.extend(requests.spawns);
+        self.transactions.proposals.extend(requests.transactions);
         self.counters.queries += requests.queries.len() as u64;
         self.queries.extend(requests.queries);
     }
@@ -624,7 +747,9 @@ impl GroupWorld {
         let ids: Vec<EntityId> = self
             .entities
             .iter()
-            .filter(|(_, r)| r.meta.last_tick < tick)
+            .filter(|(id, r)| {
+                r.meta.last_tick < tick && !self.transactions.prepared.contains_key(id)
+            })
             .map(|(&id, _)| id)
             .collect();
         let rules = self.rules.clone();
@@ -738,60 +863,21 @@ impl GroupWorld {
         self.inbox = later;
         envs.sort_by_key(|e| (e.from.tick, e.from.id, e.seq));
         for env in envs {
-            let incoming = |area: Option<(f32, f32, f32)>, everyone: bool| Incoming {
-                from: env.from,
-                area,
-                everyone,
-                forwarded: env.hops > 0,
-                trace: env.trace,
-            };
             // A sure envelope sent so long ago that we can't tell whether a copy already
             // landed: confirmed (where it's for us) but not applied.
             let stale = env.ack.is_some() && too_old(env.from.tick, tick);
             match (&env.to, &env.kind) {
-                (&Address::Entity { id }, Kind::Command { msg, body }) => {
+                (&Address::Entity { id }, Kind::Command { .. } | Kind::Action { .. }) => {
                     if !self.entities.contains_key(&id) {
-                        self.forward(id, env.clone());
+                        self.forward(id, env);
                         continue;
                     }
                     self.confirm(&env);
-                    // Only an entity's own player may command it.
-                    if stale
-                        || env.from.id != id
-                        || !self.first_delivery(id, &env.from, env.seq, tick)
-                    {
-                        continue;
+                    if !stale && (!matches!(env.kind, Kind::Command { .. }) || env.from.id == id) {
+                        self.deliver_to(id, &env, tick);
                     }
-                    let rules = self.rules.clone();
-                    let Some(info) = rules.message(*msg) else {
-                        continue;
-                    };
-                    let Some(command) = (info.decode)(body) else {
-                        continue;
-                    };
-                    self.with_me(id, tick, env.trace, &[], |me| {
-                        for handler in &info.commands {
-                            if me.despawned() {
-                                break;
-                            }
-                            handler(me, &*command);
-                        }
-                    });
                 }
-                (&Address::Entity { id }, Kind::Action { msg, body }) => {
-                    if !self.entities.contains_key(&id) {
-                        self.forward(id, env.clone());
-                        continue;
-                    }
-                    self.confirm(&env);
-                    if stale || !self.first_delivery(id, &env.from, env.seq, tick) {
-                        continue; // a copy: sent again, or forwarded as well as sent directly
-                    }
-                    self.count_delivery(&env.from);
-                    let from = incoming(None, false);
-                    self.act(id, tick, *msg, body, &from);
-                }
-                (&Address::Area { x, y, r }, Kind::Action { msg, body }) => {
+                (&Address::Area { x, y, r }, Kind::Action { .. }) => {
                     self.confirm(&env);
                     if stale {
                         continue;
@@ -805,33 +891,70 @@ impl GroupWorld {
                         })
                         .map(|rec| rec.entity.id)
                         .collect();
-                    let from = incoming(Some((x, y, r)), false);
                     for id in inside {
-                        // Two Spatial Layer Cells may both pass on the same area action.
-                        if self.first_delivery(id, &env.from, env.seq, tick) {
-                            self.count_delivery(&env.from);
-                            self.act(id, tick, *msg, body, &from);
-                        }
+                        self.deliver_to(id, &env, tick);
                     }
                 }
-                (Address::Everyone, Kind::Action { msg, body }) => {
+                (Address::Everyone, Kind::Action { .. }) => {
                     self.confirm(&env);
                     if stale {
                         continue;
                     }
                     let ids: Vec<EntityId> = self.entities.keys().copied().collect();
-                    let from = incoming(None, true);
                     for id in ids {
-                        if self.entities.contains_key(&id)
-                            && self.first_delivery(id, &env.from, env.seq, tick)
-                        {
-                            self.count_delivery(&env.from);
-                            self.act(id, tick, *msg, body, &from);
-                        }
+                        self.deliver_to(id, &env, tick);
                     }
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn deliver_to(&mut self, id: EntityId, env: &Envelope, tick: u64) {
+        if !self.first_delivery(id, &env.from, env.seq, tick) {
+            return;
+        }
+        if let Some(prepared) = self.transactions.prepared.get_mut(&id) {
+            prepared.deliveries.push(env.clone());
+        } else {
+            self.apply_delivery(id, env, tick);
+        }
+    }
+
+    fn apply_delivery(&mut self, id: EntityId, env: &Envelope, tick: u64) {
+        match &env.kind {
+            Kind::Command { msg, body } => {
+                let rules = self.rules.clone();
+                let Some(info) = rules.message(*msg) else {
+                    return;
+                };
+                let Some(command) = (info.decode)(body) else {
+                    return;
+                };
+                self.with_me(id, tick, env.trace, &[], |me| {
+                    for handler in &info.commands {
+                        if me.despawned() {
+                            break;
+                        }
+                        handler(me, &*command);
+                    }
+                });
+            }
+            Kind::Action { msg, body } => {
+                self.count_delivery(&env.from);
+                let from = Incoming {
+                    from: env.from,
+                    area: match env.to {
+                        Address::Area { x, y, r } => Some((x, y, r)),
+                        _ => None,
+                    },
+                    everyone: matches!(env.to, Address::Everyone),
+                    forwarded: env.hops > 0,
+                    trace: env.trace,
+                };
+                self.act(id, tick, *msg, body, &from);
+            }
+            _ => {}
         }
     }
 
@@ -961,6 +1084,10 @@ impl GroupWorld {
     pub fn take_releases(&mut self, tick: u64) -> Vec<(GroupId, Envelope)> {
         let mut out = Vec::new();
         for (id, to) in std::mem::take(&mut self.releases) {
+            if self.transactions.prepared.contains_key(&id) {
+                self.releases.push((id, to));
+                continue;
+            }
             let Some(mut record) = self.entities.remove(&id) else {
                 continue;
             };
@@ -1136,6 +1263,7 @@ struct Runner {
     last_due: Instant,
     /// The world's store and the process's writer, if it saves.
     saving: Option<(Arc<dyn Store>, Saver)>,
+    transactions: Option<tokio::task::JoinHandle<(Exchange, Result<Vec<Transaction>>)>>,
     /// Saved entities read back from the store, to restore.
     loaded: (
         tokio::sync::mpsc::UnboundedSender<Vec<SavedEntity>>,
@@ -1162,6 +1290,9 @@ impl Runner {
     ) -> Result<Self> {
         let mut world = GroupWorld::new(id, rules);
         world.set_saving(saving.map(|s| time::ticks_in(s.every.as_millis() as u64)));
+        if saving.is_some_and(|s| s.store.supports_transactions()) {
+            world.enable_transactions();
+        }
         let mut lag = Duration::ZERO;
         if let Some(a) = assignment {
             world.set_assignment(a);
@@ -1196,6 +1327,7 @@ impl Runner {
             last_due: Instant::now(),
             saving: saving.map(|s| (s.store.clone(), s.saver.clone())),
             loaded: tokio::sync::mpsc::unbounded_channel(),
+            transactions: None,
         })
     }
 
@@ -1243,6 +1375,39 @@ impl Runner {
                 Err(err) => warn!(err = format!("{err:#}"), "reading saved entities failed"),
             }
         });
+    }
+
+    async fn receive_transaction_updates(&mut self, tick: u64) -> Result<()> {
+        if self
+            .transactions
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+        {
+            let (request, response) = self.transactions.take().expect("finished task").await?;
+            match response {
+                Ok(entries) => self.world.receive_transactions(entries, tick),
+                Err(err) => {
+                    debug!(%err, "transaction store round failed, retrying");
+                    self.world.retry_transaction_exchange(request);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_transactions(&mut self, tick: u64) {
+        if self.transactions.is_some() {
+            return;
+        }
+        if let Some((store, _)) = &self.saving {
+            if let Some(request) = self.world.transaction_exchange(tick) {
+                let store = store.clone();
+                self.transactions = Some(tokio::spawn(async move {
+                    let response = store.exchange(request.clone()).await;
+                    (request, response)
+                }));
+            }
+        }
     }
 
     /// Send now, or after the fake lag.
@@ -1303,8 +1468,10 @@ impl Runner {
             }
         }
         self.load(tick);
+        self.receive_transaction_updates(tick).await?;
 
         self.world.step(tick);
+        self.poll_transactions(tick);
         if let Some((_, saver)) = &self.saving {
             saver.queue(self.world.take_saves());
         }
@@ -1362,6 +1529,14 @@ impl Runner {
         }
         self.world.record_tick(started.elapsed());
         Ok(())
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        if let Some(task) = &self.transactions {
+            task.abort();
+        }
     }
 }
 

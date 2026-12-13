@@ -676,6 +676,7 @@ fn only_visible_components_of_others_can_be_read() {
         inputs: &[],
         requests: &mut requests,
         despawned: &mut despawned,
+        transactions_enabled: false,
     };
     let seen = me
         .find(2)
@@ -707,6 +708,7 @@ fn a_query_can_ask_for_only_some_components() {
         inputs: &[],
         requests: &mut requests,
         despawned: &mut despawned,
+        transactions_enabled: false,
     };
     me.query(
         crate::Query::within(5.0)

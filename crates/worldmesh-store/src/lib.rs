@@ -28,6 +28,7 @@ use serde_json::Value;
 mod memory;
 mod postgres;
 mod saver;
+pub mod transactions;
 
 pub use memory::MemoryStore;
 pub use postgres::PostgresStore;
@@ -101,6 +102,24 @@ pub trait Store: Send + Sync + 'static {
 
     /// Forget removal markers older than this. Returns how many.
     fn forget_removed(&self, older_than: Duration) -> BoxFuture<'_, Result<u64>>;
+
+    /// Whether this store can coordinate transactions across group processes.
+    fn supports_transactions(&self) -> bool {
+        false
+    }
+
+    /// Advance the shared transaction journal and read proposals and decisions.
+    fn exchange(
+        &self,
+        _exchange: transactions::Exchange,
+    ) -> BoxFuture<'_, Result<Vec<transactions::Transaction>>> {
+        Box::pin(async { bail!("this store does not support transactions") })
+    }
+
+    /// Abort unfinished proposals before loading a saved world after a restart.
+    fn abort_pending_transactions(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 
     /// What it is, for logs (without passwords).
     fn describe(&self) -> String;
@@ -229,6 +248,106 @@ pub(crate) mod tests {
                 .await
                 .unwrap(),
             1
+        );
+    }
+
+    pub async fn transactions_are_atomic(store: &dyn Store) {
+        use transactions::{Decision, Exchange, Proposal, Vote};
+
+        let ids = vec![1, 2];
+        store
+            .write(vec![
+                Change::Save(saved(1, 10, 10)),
+                Change::Save(saved(2, 10, 0)),
+            ])
+            .await
+            .unwrap();
+
+        for (id, tick, want) in [
+            ("commit", 20, Decision::Committed(22)),
+            ("stale", 24, Decision::Aborted),
+        ] {
+            let p = Proposal {
+                id: id.into(),
+                name: "transfer".into(),
+                participants: ids.clone(),
+                body: vec![],
+                expires: 30,
+            };
+            let first = Exchange {
+                tick,
+                owned: vec![1],
+                watching: vec![id.into()],
+                proposals: vec![p],
+                votes: vec![Vote {
+                    proposal: id.into(),
+                    participant: 1,
+                    change: Some(saved(1, tick, 7)),
+                }],
+            };
+            let one = store.exchange(first.clone()).await.unwrap();
+            assert_eq!(one[0].decision, Decision::Pending);
+            assert!(one[0].prepared(1));
+
+            // The first side is invisible before the final vote, including after retries.
+            store.exchange(first).await.unwrap();
+            let second = Exchange {
+                tick: tick + 1,
+                owned: vec![2],
+                watching: vec![id.into()],
+                votes: vec![Vote {
+                    proposal: id.into(),
+                    participant: 2,
+                    change: Some(saved(2, tick, 3)),
+                }],
+                ..Exchange::default()
+            };
+            if id == "commit" {
+                let before = store.read(ids.clone()).await.unwrap();
+                assert!(before.contains(&saved(1, 10, 10)));
+                assert!(before.contains(&saved(2, 10, 0)));
+            } else {
+                // One row qualifies for the write. The newer second row must make the
+                // store roll the first one back, too.
+                store
+                    .write(vec![Change::Save(saved(2, 27, 3))])
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                store.exchange(second.clone()).await.unwrap()[0].decision,
+                want
+            );
+            assert_eq!(store.exchange(second).await.unwrap()[0].decision, want);
+            if id == "commit" {
+                store
+                    .write(vec![Change::Save(saved(1, tick + 1, 10))])
+                    .await
+                    .unwrap();
+            }
+        }
+        let after = store.read(ids).await.unwrap();
+        assert!(after.contains(&saved(1, 22, 7)));
+        assert!(after.contains(&saved(2, 27, 3)));
+
+        let unfinished = Exchange {
+            tick: 28,
+            watching: vec!["unfinished".into()],
+            proposals: vec![Proposal {
+                id: "unfinished".into(),
+                name: "transfer".into(),
+                participants: vec![1, 2],
+                body: vec![],
+                expires: 35,
+            }],
+            ..Exchange::default()
+        };
+        store.exchange(unfinished.clone()).await.unwrap();
+        store.abort_pending_transactions().await.unwrap();
+        assert_eq!(
+            store.exchange(unfinished).await.unwrap()[0].decision,
+            Decision::Aborted,
+            "a retried proposal cannot reopen after a restart"
         );
     }
 

@@ -385,3 +385,37 @@ fn each_plugin_adds_its_components_to_the_kinds() {
         assert!(schema.components.iter().any(|c| c == name), "{name}");
     }
 }
+
+#[test]
+fn one_bot_buys_an_apple_from_a_bot_in_another_group() {
+    use crate::trade::{Purse, TradeBots};
+
+    let mut w = world(2);
+    w.save_to(std::sync::Arc::new(Default::default()));
+    let player = w.join(1);
+    let a = w.spawn_in(1, Spawn::new("bot", 20.0, 20.0));
+    let b = w.spawn_in(2, Spawn::new("bot", 20.0, 21.0));
+    w.command(
+        player,
+        TradeBots {
+            buyer: a,
+            seller: b,
+        },
+    );
+    w.run(8);
+    w.restart();
+    assert_eq!(
+        w.entity(a).unwrap().get::<Purse>(),
+        Some(&Purse {
+            coins: 1,
+            apples: 3
+        })
+    );
+    assert_eq!(
+        w.entity(b).unwrap().get::<Purse>(),
+        Some(&Purse {
+            coins: 3,
+            apples: 1
+        })
+    );
+}

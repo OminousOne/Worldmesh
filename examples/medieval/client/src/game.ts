@@ -1,5 +1,5 @@
 // The game's side of the protocol: the components, events and commands its server's plugins
-// register (they mirror the Rust types in ../server/src/{movement,combat,bots}.rs), and its
+// register (they mirror the Rust types in ../server/src/{movement,combat,bots,trade}.rs), and its
 // movement rules for client-side prediction.
 
 import type { PredictionRules, SnapshotEntity } from '@worldmesh/client';
@@ -10,13 +10,14 @@ export type MapData = Grid;
 export type Ability = 'sword' | 'bow' | 'fireball';
 export type BotMode = 'aggressive' | 'fight_back' | 'wander';
 
-/** A unit's visible components, by name (Combat's: everything else stays on the server). */
+/** A unit's visible components, by name. */
 export type Components = {
   health?: number;
   /** Present while dead. */
   dead?: { until: number };
   /** Who it's fighting. */
   fighting?: number;
+  purse?: { coins: number; apples: number };
 };
 
 /** What the renderer needs of a unit, from its kind and components. */
@@ -58,6 +59,7 @@ export type Commands = {
   use: { ability: Ability; target: Target };
   spawn_bots: { count: number; mode: BotMode };
   clear_bots: null;
+  trade_bots: { buyer: number; seller: number };
 };
 
 /** What prediction keeps about your own unit: where it is and the direction it holds. */

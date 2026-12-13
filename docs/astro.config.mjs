@@ -46,7 +46,7 @@ export default defineConfig({
           description:
             'Worldmesh is a Rust networking library for large multiplayer worlds. It does the networking and none of the game: a game is a World built from plugins that register components, commands, actions, events, systems and kinds. Worldmesh runs it across Server Entity Groups (which simulate entities), Spatial Layer Cells (which own areas of the map, build players\' views, route area actions and answer spatial queries), an orchestrator and gateways, all over NATS, with an optional Postgres store that saves the kinds a game chooses across restarts. Browser clients use @worldmesh/client.',
           details:
-            'For agents: start with the World reference and the "Your first game" guide. Game code only runs in Server Entity Groups, in systems and command/action handlers, through the Me handle, and only changes the entity it runs for. Actions are always delivered on the next tick, wherever the target is. Test game rules with worldmesh::testing::TestWorld (no NATS needed).',
+            'For agents: start with the World reference and the "Your first game" guide. Game code runs in Server Entity Groups and changes its own entity. Actions normally land on the next tick. A transaction changes several saved entities together. Test game rules with worldmesh::testing::TestWorld (no NATS needed).',
           promote: ['getting-started/**', 'reference/world', 'concepts/**'],
         }),
       ],

@@ -29,6 +29,7 @@ worldmesh::run(world).await
 | `input::<I>()` | The world's input type. One per world. |
 | `command(f)` | A handler for a command `C`: `Fn(&mut Me, &C)` |
 | `action(f)` | A handler for an action `A`: `Fn(&mut Me, &A, &Incoming)` |
+| `transaction(f)` | One handler for a proposal type `M`. It runs on each participant and returns whether that participant accepts. |
 | `event::<E>()` | An event type |
 | `system(stage, f)` | `Fn(&mut Me)`, for every entity, every tick |
 | `system_for::<T>(stage, f)` | The same, only for entities with a `T` |
@@ -158,8 +159,9 @@ Within a stage, systems run in the order they were registered. Commands and acti
 
 | Method | Does |
 | --- | --- |
-| `send(to, action) -> u64` | Sends an action once: it lands on the next tick wherever the target is, or is lost if the bus drops it. Returns its trace. |
+| `send(to, action) -> u64` | Sends an action once. It normally lands on the next tick wherever the target is, and the bus can drop it. Returns its trace. |
 | `send_reliable(to, action) -> u64` | Sends an action that's sure to land, exactly once: sent again until the target's group confirms it, for up to 5 s. Normally lands on the next tick too. Returns its trace. |
+| `transaction(&[ids], proposal)` | Queues an [atomic exchange](/Worldmesh/concepts/entities-and-actions/#transactions) involving this entity and the named entities. Returns a `Result<(), TransactionError>`. |
 | `emit(event)` | Shows an event to players who can see this entity, and to its own player |
 | `emit_at(x, y, event)` | Shows an event to players who can see (x, y) |
 | `emit_involving(event, &[ids])` | Like `emit`, plus these players wherever they are |
@@ -280,7 +282,7 @@ pub struct Facts {
 ## Rules of thumb
 
 - **Keep entity state in components.** Plugins are shared and never change. Anything per entity must travel with the entity.
-- **Never assume where another entity is simulated.** It might be in this group now and another one next tick. Use actions for anything that changes another entity.
+- **Never assume where another entity is simulated.** It might be in this group now and another one next tick. Use actions for independent changes and transactions when several entities must change together.
 - **Judge actions by `from` and `position_at(from.from.tick)`**, never by what the sender claims in the action.
 - **Seed randomness from the entity and the tick**, so an entity decides the same thing whichever group simulates it.
 - **Ask only for what you'll read.** `Query::with` keeps spatial query results small, and they're the biggest thing on the bus in a crowd.

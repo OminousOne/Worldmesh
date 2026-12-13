@@ -28,6 +28,7 @@ use worldmesh_store::SavedEntity;
 use crate::component::{decode_component, AnyComponent, Bundle, Component, Message, Wire};
 use crate::entity::{Entity, Spawn};
 use crate::me::{Incoming, Me};
+use crate::transaction::{Handler, Participant, TransactionContext};
 
 /// A feature of a game: registers what it needs on the [`World`].
 pub trait Plugin {
@@ -205,6 +206,7 @@ pub struct World {
     messages: Vec<MessageInfo>,
     kinds: Vec<KindInfo>,
     systems: Vec<SystemInfo>,
+    transactions: HashMap<&'static str, (TypeId, Handler)>,
     input: Option<(TypeId, FromJson)>,
     connect: Option<ConnectFn>,
     join: Option<JoinFn>,
@@ -219,6 +221,7 @@ impl World {
             messages: Vec::new(),
             kinds: Vec::new(),
             systems: Vec::new(),
+            transactions: HashMap::new(),
             input: None,
             connect: None,
             join: None,
@@ -339,6 +342,29 @@ impl World {
             }
         });
         self.message::<A>(Category::Action).actions.push(run);
+        self
+    }
+
+    /// Register the participant handler for a transaction proposed with [`Me::transaction`].
+    /// Each entity runs it on its own copy. Return true to accept the edits, false to reject
+    /// the whole exchange. Keep side effects inside the participant's components.
+    pub fn transaction<M: Message>(
+        &mut self,
+        handler: impl Fn(&mut Participant<'_>, &M, &TransactionContext<'_>) -> bool
+            + Send
+            + Sync
+            + 'static,
+    ) -> &mut Self {
+        let run: Handler = Arc::new(move |entity, body, context| {
+            codec::from_bytes::<M>(body).is_some_and(|message| handler(entity, &message, context))
+        });
+        assert!(
+            self.transactions
+                .insert(M::NAME, (TypeId::of::<M>(), run))
+                .is_none(),
+            "a transaction named {:?} already has a handler",
+            M::NAME
+        );
         self
     }
 
@@ -473,6 +499,7 @@ impl World {
             messages,
             kinds,
             systems,
+            transactions,
             input,
             connect,
             join,
@@ -521,6 +548,7 @@ impl World {
             kinds,
             kind_ids,
             systems: staged,
+            transactions,
             input: input.map(|(_, f)| f),
             connect,
             join,
@@ -541,6 +569,7 @@ pub struct Rules {
     kinds: Vec<KindInfo>,
     kind_ids: HashMap<String, u16>,
     pub(crate) systems: [Vec<(Option<TypeId>, System)>; 3],
+    pub(crate) transactions: HashMap<&'static str, (TypeId, Handler)>,
     input: Option<FromJson>,
     connect: Option<ConnectFn>,
     join: JoinFn,
@@ -548,6 +577,12 @@ pub struct Rules {
 }
 
 impl Rules {
+    pub(crate) fn has_transaction<M: Message>(&self) -> bool {
+        self.transactions
+            .get(M::NAME)
+            .is_some_and(|(ty, _)| *ty == TypeId::of::<M>())
+    }
+
     /// The names behind every id, for clients.
     pub fn schema(&self) -> Schema {
         Schema {

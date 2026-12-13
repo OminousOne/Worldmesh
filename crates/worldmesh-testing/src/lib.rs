@@ -190,6 +190,7 @@ impl TestWorld {
         let every = Some(self.save_every);
         for g in self.groups.values_mut() {
             g.set_saving(every);
+            g.enable_transactions();
         }
         self
     }
@@ -218,7 +219,10 @@ impl TestWorld {
             *g = GroupWorld::new(id, self.rules.clone());
             g.set_assignment(&self.assignment);
             g.set_saving(every);
+            g.enable_transactions();
         }
+        futures::executor::block_on(store.abort_pending_transactions())
+            .expect("the memory store closes interrupted transactions");
         for (&id, c) in self.cells.iter_mut() {
             *c = SpatialWorld::new(id, self.config);
             c.set_assignment(&self.assignment);
@@ -467,6 +471,16 @@ impl TestWorld {
             .extend(copies.into_iter().map(|(s, env)| (s, Msg::Envelope(env))));
         for (subject, msg) in std::mem::take(&mut self.pending) {
             self.deliver(&subject, msg);
+        }
+
+        if let Some(store) = &self.store {
+            for group in self.groups.values_mut() {
+                if let Some(request) = group.transaction_exchange(tick) {
+                    let entries = futures::executor::block_on(store.exchange(request))
+                        .expect("the memory store coordinates transactions");
+                    group.receive_transactions(entries, tick);
+                }
+            }
         }
 
         let mut reports = Vec::new();
@@ -751,6 +765,9 @@ fn decode_events<E: Message>(rules: &Rules, events: &[WireEvent]) -> Vec<E> {
         .filter_map(|e| codec::from_bytes(&e.body))
         .collect()
 }
+
+#[cfg(test)]
+mod transactions;
 
 #[cfg(test)]
 mod tests {

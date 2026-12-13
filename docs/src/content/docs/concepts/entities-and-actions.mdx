@@ -30,7 +30,7 @@ An entity's components move with it to whichever group simulates it next, so kee
 
 ## Actions
 
-Entities affect each other only through actions. There are two ways to send one, like UDP and TCP:
+Use actions to request an independent change in another entity. There are two ways to send one, like UDP and TCP:
 
 | Call | If the bus drops it |
 | --- | --- |
@@ -47,9 +47,9 @@ Both reach the same handlers, so the receiver doesn't care which was used. `to` 
 
 The target runs every handler registered for that action, in its own group, in the order they were registered.
 
-### Always the next tick
+### Normally the next tick
 
-Every action is delivered on the tick after it was sent, wherever the target is: in the same group, in a group on another machine, or moving between groups. It never lands on the same tick, even within one group, and it takes no longer as long as every process keeps up. Game rules can count on it: an arrow takes one tick to land, every time.
+Actions normally land the tick after they were sent, even when the target is on another machine or moving between groups. Delayed messages take effect when they arrive. A participant waiting on a transaction holds its actions until the transaction settles.
 
 <ActionTrip />
 
@@ -121,6 +121,30 @@ The medieval example splits each ability in two:
 2. **The target's side**, in the target's group (an action handler): was I in reach, and in sight, when it was sent? Then apply it.
 
 Each side checks what only it knows exactly. Neither needs the other's state.
+
+## Transactions
+
+Use a transaction when component changes to several entities must happen together. For example, the medieval bots trade an apple for a coin. If the buyer has no coins or the seller has no apples, both keep what they started with.
+
+Register one handler for the proposal type with `world.transaction`. From a system, action, or command handler, call `me.transaction(&[other_id], proposal)`. The caller is a participant, too. Each Server Entity Group runs the handler for the participants it owns, using a private copy of each entity. Use `context.proposer` and `context.participants` to decide what this participant should do. Return `true` to accept or `false` to abort the exchange. Use `participant.get_mut::<T>()` to edit existing components. Keep other side effects out of the handler because its changes may be discarded.
+
+```rust
+// Move one coin from the proposer to the recipient.
+world.transaction(|participant, _: &PayCoin, context| {
+    let payer = participant.id == context.proposer;
+    let Some(coins) = participant.get_mut::<Coins>() else {
+        return false;
+    };
+    let next = if payer { coins.0.checked_sub(1) } else { coins.0.checked_add(1) };
+    let Some(next) = next else { return false };
+    coins.0 = next;
+    true
+});
+```
+
+Every participant must belong to a [saved kind](/Worldmesh/concepts/saving/) and the groups must share a Postgres store. `Ok(())` from `me.transaction` means the proposal was queued. Every participant must vote to commit, and a missing participant or vote makes the proposal expire after two seconds. While a participant waits for the decision, its group pauses its systems and holds its actions, commands, inputs, and handoffs. A prepared participant waits for the store to return a decision, including during a store outage.
+
+The store writes all accepted snapshots and the commit decision together. If a group crashes before its vote is recorded, the exchange can expire. If its vote was recorded and the exchange commits, the committed entity state is saved even if that group never sees the result. When the world restarts it discards unfinished proposals. [Immediate recovery of entities from a dead group](https://github.com/OminousOne/Worldmesh/issues/8) is still open. Independent groups resume their simulation as they read the decision. Spatial queries and client snapshots can reflect different ticks as usual.
 
 ## Commands
 

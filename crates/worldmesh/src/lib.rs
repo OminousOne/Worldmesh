@@ -11,8 +11,9 @@
 //! - **systems**: code that runs for every entity every tick, in stages,
 //! - **kinds**: named bundles of components to spawn entities from.
 //!
-//! Game code always runs as one entity, through [`Me`]: it changes only that entity, and
-//! reaches others by sending actions and making spatial queries. Worldmesh runs everything else:
+//! Game code runs as one entity. Through [`Me`] it changes that entity, and
+//! reaches others through actions, spatial queries and [`Me::transaction`]. Worldmesh runs
+//! everything else:
 //!
 //! - **Server Entity Groups** ([`group`]) simulate entities. Each entity lives in exactly one
 //!   group, and groups hand entities to each other live. This is the only place game code runs.
@@ -52,7 +53,8 @@ pub use gateway::GatewayOptions;
 pub use protocol::{EntityId, GroupId, SPAWNED_ID_START};
 pub use worldmesh_sim::{
     Account, AnyComponent, Bundle, Category, Component, Connect, Entity, Incoming, Me, Message,
-    Nearby, Player, Plugin, Query, Rules, Spawn, Stage, Timed, To, Wire, World,
+    Nearby, Participant, Player, Plugin, Query, Rules, Spawn, Stage, Timed, To, TransactionContext,
+    TransactionError, Wire, World,
 };
 
 /// `#[derive(Component)]` and `#[derive(Message)]`. Name one with

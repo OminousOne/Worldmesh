@@ -312,7 +312,11 @@ impl Orchestrator {
                 self.loading = Loading::Reading;
                 let tx = index.clone();
                 tokio::spawn(async move {
-                    let _ = tx.send(store.index().await);
+                    let result = async {
+                        store.abort_pending_transactions().await?;
+                        store.index().await
+                    };
+                    let _ = tx.send(result.await);
                 });
             }
             Loading::Waiting(_) => {

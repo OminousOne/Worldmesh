@@ -1,12 +1,13 @@
 //! An example game on Worldmesh: an isometric world with a walled town, swords, bows,
 //! fireballs and bots that fight back. Everything here is game code, built on the library as
-//! three plugins:
+//! four plugins:
 //!
 //! - [`movement::Movement`]: walking on the map. The client runs the same rules to predict
 //!   its own player.
 //! - [`combat::Combat`]: health, abilities, death and respawning.
 //! - [`bots::Bots`]: bot AI. It sees the world only through what Worldmesh gives it (its own
 //!   group's entities exactly, everyone else from spatial query results).
+//! - [`trade::Trade`]: bots exchanging coins and apples through a transaction.
 //!
 //! [`world`] puts them together with the map and two kinds of unit, "hero" (players) and
 //! "bot".
@@ -19,6 +20,7 @@ pub mod bots;
 pub mod combat;
 pub mod map;
 pub mod movement;
+pub mod trade;
 
 /// Seed for the generated map. Every process generates the same map from it.
 pub const WORLD_SEED: u64 = 0x5EED_CAFE;
@@ -52,6 +54,7 @@ pub fn world() -> World {
         .plugin(movement::Movement { map: map.clone() })
         .plugin(combat::Combat { map: map.clone() })
         .plugin(bots::Bots { map: map.clone() })
+        .plugin(trade::Trade)
         .welcome("map", &*map);
     world.join(move |player| {
         let (x, y) = map.spawn_point(player.id);

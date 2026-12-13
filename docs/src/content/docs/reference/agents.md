@@ -32,8 +32,8 @@ The repository root has an `AGENTS.md` with how to build, test and change Worldm
 The mistakes an agent is most likely to make, and what to do instead:
 
 1. **Worldmesh is only the networking.** It has no health, movement or anything else a game needs: add them as components, systems and handlers in your own plugins. Don't look for them in the library.
-2. **Game code only runs in systems and command or action handlers, through `Me`,** and changes only the entity it runs for. There's no global world to reach into; another entity may be on another machine.
-3. **Change other entities only with actions**: `me.send_reliable` for what must land (damage, items, state changes), `me.send` for what the next tick replaces anyway. Never keep references to other entities, or state about them outside your own entity's components.
+2. **Game code changes the entity it runs for.** Systems and command or action handlers use `Me`. A transaction handler edits a working copy of its participant.
+3. **Use actions for independent changes.** Use `me.send_reliable` for what must land and `me.send` for what the next tick replaces. Use `me.transaction` when saved entities must change together. Keep your entity’s state in its own components.
 4. **Actions land on the next tick, wherever the target is, and never twice.** Don't add your own retries, acks or delays.
 5. **Check actions on the receiving side with `Incoming::from` and `me.position_at(from.from.tick)`.** Never trust positions or ids a client put in a command or input.
 6. **Seed randomness from (entity id, tick).** An entity can move to another group at any tick and must decide the same thing there.

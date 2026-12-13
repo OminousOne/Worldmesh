@@ -215,7 +215,7 @@ function drawGhost(isMe: boolean): Container {
 }
 
 /** A unit as the client knows it, flattened for drawing. */
-type Unit = Look & { id: number; name: string; x: number; y: number; group: number; spatial: number };
+type Unit = Look & { purse?: Components['purse']; id: number; name: string; x: number; y: number; group: number; spatial: number };
 
 /** A unit on screen. Its positions live in the client (`samples` is the client's array). */
 type Drawn = {
@@ -690,7 +690,9 @@ async function main() {
     `<button class="wide bots-spawn">Spawn</button><button class="wide bots-clear">Clear</button></div>` +
     `<div class="row">New bots <select class="bots-mode" title="How the next bots you spawn behave">` +
     `<option value="aggressive" selected>pick fights</option><option value="fight_back">only fight back</option>` +
-    `<option value="wander">just run around</option></select></div><div class="muted combat-stats"></div>`;
+    `<option value="wander">just run around</option></select></div>` +
+    `<div class="row"><button class="wide bots-trade">Trade between two visible bots</button></div>` +
+    `<div class="muted combat-stats"></div>`;
   const q = <T extends HTMLElement>(cls: string) => bots.querySelector<T>(`.${cls}`)!;
   q('bots-spawn').addEventListener('click', (e) => {
     const count = Math.max(1, Math.min(200, Number(q<HTMLInputElement>('bots-count').value) || 20));
@@ -699,6 +701,15 @@ async function main() {
   });
   q('bots-clear').addEventListener('click', (e) => {
     client.sendCommand('clear_bots', null);
+    (e.currentTarget as HTMLElement).blur();
+  });
+  q('bots-trade').addEventListener('click', (e) => {
+    const [buyer, seller] = [...units.values()].filter((unit) => unit.state.purse);
+    if (buyer && seller) {
+      client.sendCommand('trade_bots', { buyer: buyer.state.id, seller: seller.state.id });
+    } else {
+      log('Two bots need to be in view to trade.');
+    }
     (e.currentTarget as HTMLElement).blur();
   });
   const combatStats = q('combat-stats');
@@ -725,6 +736,7 @@ async function main() {
 
   const toUnit = (s: SnapshotEntity<Components>): Unit => ({
     ...lookOf(s),
+    purse: s.view.purse,
     id: s.id,
     name: nameOf(s.id, s.kind === 'bot'),
     x: s.x,
@@ -747,6 +759,11 @@ async function main() {
       }
       e.group = s.group;
       if (e.state.hp !== unit.hp) drawHp(e.hpFill, unit.hp);
+      const purse = unit.purse;
+      const previous = e.state.purse;
+      if (purse && previous && (purse.coins !== previous.coins || purse.apples !== previous.apples)) {
+        log(`${unit.name} now has ${purse.coins} coins and ${purse.apples} apples.`);
+      }
       e.state = unit;
       updateLabel(e);
       updateRing(e);

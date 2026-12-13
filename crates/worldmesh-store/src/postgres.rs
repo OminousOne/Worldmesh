@@ -1,5 +1,6 @@
-//! Postgres: one table, `worldmesh_entities`, one row per entity, its components as `jsonb`.
-//! The table is created on first connect. Use one database (or schema) per world.
+//! Postgres keeps a row per saved entity in `worldmesh_entities` and decisions in
+//! `worldmesh_transactions`. Both tables are created on first connect. Use one database
+//! (or schema) per world.
 //!
 //! TLS follows the URL's `sslmode`: `prefer` (the default) uses TLS when the server offers it,
 //! `require` insists, `disable` never does. Certificates are checked against the system's
@@ -13,13 +14,17 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_postgres::config::Host;
-use tokio_postgres::{Client, Config};
+use tokio_postgres::{Client, Config, GenericClient};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::{info, warn};
 
+use crate::transactions::{Decision, Exchange, Transaction};
 use crate::{BoxFuture, Change, EntityId, SavedEntity, Store};
 
+// Every group can open the same empty database at startup.
 const SCHEMA: &str = "
+BEGIN;
+SELECT pg_advisory_xact_lock(hashtext('worldmesh schema'));
 CREATE TABLE IF NOT EXISTS worldmesh_entities (
     id         bigint PRIMARY KEY,
     kind       text NOT NULL,
@@ -31,6 +36,17 @@ CREATE TABLE IF NOT EXISTS worldmesh_entities (
 );
 COMMENT ON TABLE worldmesh_entities IS
     'Worldmesh saved entities. components is null for a removed entity (kept a while so a late save cannot bring it back).';
+CREATE TABLE IF NOT EXISTS worldmesh_transactions (
+    id           text PRIMARY KEY,
+    participants bigint[] NOT NULL,
+    deadline     bigint,
+    record       jsonb NOT NULL
+);
+CREATE INDEX IF NOT EXISTS worldmesh_transactions_participants
+    ON worldmesh_transactions USING gin (participants) WHERE deadline IS NOT NULL;
+CREATE INDEX IF NOT EXISTS worldmesh_transactions_deadline
+    ON worldmesh_transactions (deadline) WHERE deadline IS NOT NULL;
+COMMIT;
 ";
 
 /// Insert or update each entity, unless what's stored is newer (by tick).
@@ -40,7 +56,8 @@ SELECT * FROM unnest($1::bigint[], $2::text[], $3::real[], $4::real[], $5::bigin
 ON CONFLICT (id) DO UPDATE SET
     kind = EXCLUDED.kind, x = EXCLUDED.x, y = EXCLUDED.y, tick = EXCLUDED.tick,
     components = EXCLUDED.components, saved_at = now()
-WHERE worldmesh_entities.tick <= EXCLUDED.tick
+WHERE worldmesh_entities.tick < EXCLUDED.tick
+   OR ($7 AND worldmesh_entities.tick = EXCLUDED.tick)
 ";
 
 pub struct PostgresStore {
@@ -52,7 +69,7 @@ pub struct PostgresStore {
 }
 
 impl PostgresStore {
-    /// Connect (creating the table if it's missing).
+    /// Connect and create the schema if needed.
     pub async fn connect(url: &str) -> Result<Self> {
         let config: Config = url.parse().context("reading the Postgres URL")?;
         let store = Self {
@@ -83,52 +100,62 @@ impl PostgresStore {
             client
                 .batch_execute(SCHEMA)
                 .await
-                .context("creating the worldmesh_entities table")?;
+                .context("initializing the Worldmesh schema")?;
             *guard = Some(client);
         }
         Ok(guard)
     }
 }
 
+async fn write_entities(
+    client: &impl GenericClient,
+    changes: Vec<Change>,
+    allow_equal: bool,
+) -> Result<u64> {
+    let n = changes.len();
+    let (mut ids, mut kinds, mut xs, mut ys, mut ticks, mut components) = (
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+    );
+    for c in changes {
+        let tick = i64::try_from(c.tick()).unwrap_or(i64::MAX);
+        match c {
+            Change::Save(e) => {
+                ids.push(i64::from(e.id));
+                kinds.push(e.kind);
+                xs.push(e.x);
+                ys.push(e.y);
+                ticks.push(tick);
+                components.push(Some(Value::Object(e.components.into_iter().collect())));
+            }
+            Change::Remove { id, .. } => {
+                ids.push(i64::from(id));
+                kinds.push(String::new());
+                xs.push(0.0);
+                ys.push(0.0);
+                ticks.push(tick);
+                components.push(None);
+            }
+        }
+    }
+    client
+        .execute(
+            WRITE,
+            &[&ids, &kinds, &xs, &ys, &ticks, &components, &allow_equal],
+        )
+        .await
+        .context("saving entities")
+}
+
 impl Store for PostgresStore {
     fn write(&self, changes: Vec<Change>) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            let n = changes.len();
-            let (mut ids, mut kinds, mut xs, mut ys, mut ticks, mut components) = (
-                Vec::with_capacity(n),
-                Vec::with_capacity(n),
-                Vec::with_capacity(n),
-                Vec::with_capacity(n),
-                Vec::with_capacity(n),
-                Vec::with_capacity(n),
-            );
-            for c in changes {
-                let tick = i64::try_from(c.tick()).unwrap_or(i64::MAX);
-                match c {
-                    Change::Save(e) => {
-                        ids.push(i64::from(e.id));
-                        kinds.push(e.kind);
-                        xs.push(e.x);
-                        ys.push(e.y);
-                        ticks.push(tick);
-                        components.push(Some(Value::Object(e.components.into_iter().collect())));
-                    }
-                    Change::Remove { id, .. } => {
-                        ids.push(i64::from(id));
-                        kinds.push(String::new());
-                        xs.push(0.0);
-                        ys.push(0.0);
-                        ticks.push(tick);
-                        components.push(None);
-                    }
-                }
-            }
             let guard = self.client().await?;
-            let client = guard.as_ref().expect("connected");
-            client
-                .execute(WRITE, &[&ids, &kinds, &xs, &ys, &ticks, &components])
-                .await
-                .context("saving entities")?;
+            write_entities(guard.as_ref().expect("connected"), changes, true).await?;
             Ok(())
         })
     }
@@ -213,6 +240,107 @@ impl Store for PostgresStore {
         })
     }
 
+    fn supports_transactions(&self) -> bool {
+        true
+    }
+
+    fn exchange(&self, exchange: Exchange) -> BoxFuture<'_, Result<Vec<Transaction>>> {
+        Box::pin(async move {
+            let mut guard = self.client().await?;
+            let client = guard.as_mut().expect("connected");
+            let mut db = client.transaction().await?;
+            for proposal in exchange.proposals {
+                let ids: Vec<i64> = proposal
+                    .participants
+                    .iter()
+                    .copied()
+                    .map(i64::from)
+                    .collect();
+                let deadline = i64::try_from(proposal.expires)?;
+                let id = proposal.id.clone();
+                let record = serde_json::to_value(Transaction::new(proposal))?;
+                db.execute(
+                    "INSERT INTO worldmesh_transactions VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (id) DO NOTHING",
+                    &[&id, &ids, &deadline, &record],
+                )
+                .await?;
+            }
+            let owned: Vec<i64> = exchange.owned.into_iter().map(i64::from).collect();
+            let tick = i64::try_from(exchange.tick)?;
+            let rows = db
+                .query(
+                    "SELECT record, deadline, participants && $2 AS owned
+                 FROM worldmesh_transactions WHERE id = ANY($1)
+                 OR (deadline IS NOT NULL AND (participants && $2 OR deadline <= $3))
+                 ORDER BY id FOR UPDATE",
+                    &[&exchange.watching, &owned, &tick],
+                )
+                .await?;
+            let mut result = Vec::new();
+            for row in rows {
+                let mut entry: Transaction = serde_json::from_value(row.get(0))?;
+                let mut deadline: Option<i64> = row.get(1);
+                let owned: bool = row.get(2);
+                if let Some(expiry) = deadline {
+                    if expiry <= tick
+                        || exchange
+                            .votes
+                            .iter()
+                            .any(|v| v.proposal == entry.proposal.id)
+                    {
+                        let changes = entry.advance(exchange.tick, &exchange.votes);
+                        if !changes.is_empty() {
+                            let n = changes.len() as u64;
+                            let save = db.transaction().await?;
+                            let written = write_entities(
+                                &save,
+                                changes.into_iter().map(Change::Save).collect(),
+                                false,
+                            )
+                            .await?;
+                            if written == n {
+                                save.commit().await?;
+                            } else {
+                                save.rollback().await?;
+                                entry.abort();
+                            }
+                        }
+                        if entry.decision != Decision::Pending {
+                            deadline = None;
+                        }
+                        db.execute(
+                            "UPDATE worldmesh_transactions SET deadline = $2, record = $3 WHERE id = $1",
+                            &[&entry.proposal.id, &deadline, &serde_json::to_value(&entry)?],
+                        ).await?;
+                    }
+                }
+                if owned || exchange.watching.contains(&entry.proposal.id) {
+                    result.push(entry);
+                }
+            }
+            db.commit().await?;
+            Ok(result)
+        })
+    }
+
+    fn abort_pending_transactions(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let guard = self.client().await?;
+            guard
+                .as_ref()
+                .expect("connected")
+                .execute(
+                    r#"UPDATE worldmesh_transactions SET deadline = NULL,
+                    record = record || '{"decision":"Aborted","votes":{}}'::jsonb
+                 WHERE deadline IS NOT NULL"#,
+                    &[],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
     fn describe(&self) -> String {
         self.describe.clone()
     }
@@ -251,8 +379,8 @@ fn tls() -> Result<MakeRustlsConnect> {
 mod tests {
     use super::*;
 
-    /// Runs against a real Postgres when `WORLDMESH_TEST_POSTGRES` holds its URL (the table is
-    /// dropped first, so use a throwaway database).
+    /// Runs against a real Postgres when `WORLDMESH_TEST_POSTGRES` holds its URL. It drops
+    /// the Worldmesh tables first, so use a throwaway database.
     #[tokio::test]
     async fn behaves_like_a_store() {
         let Ok(url) = std::env::var("WORLDMESH_TEST_POSTGRES") else {
@@ -265,12 +393,13 @@ mod tests {
             guard
                 .as_ref()
                 .unwrap()
-                .batch_execute("DROP TABLE worldmesh_entities")
+                .batch_execute("DROP TABLE worldmesh_entities, worldmesh_transactions")
                 .await
                 .unwrap();
         }
         *store.client.lock().await = None; // reconnect, creating the table again
         crate::tests::behaves(&store).await;
+        crate::tests::transactions_are_atomic(&store).await;
         assert!(store.describe().starts_with("postgres://"));
         assert!(!store.describe().contains("secret"));
     }

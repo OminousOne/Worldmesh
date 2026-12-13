@@ -51,7 +51,7 @@ Each group saves its own entities. Every saved entity is checked once per save p
 
 Writes happen in batches, in the background. If the database is unreachable, the simulation carries on and the writes wait and are retried, the newest version of each entity winning.
 
-So a crash loses at most one save period of changes to each entity:
+Ordinary changes can be lost if a crash happens before their next save. [Transactions](/Worldmesh/concepts/entities-and-actions/#transactions) write every participant at commit, outside the periodic saves.
 
 <SaveTimeline />
 

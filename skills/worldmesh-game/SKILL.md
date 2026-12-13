@@ -89,8 +89,8 @@ Components and messages derive `Component` / `Message` plus `Serialize, Deserial
 ## Rules (follow all of them)
 
 1. Worldmesh is only the networking. Every game feature (even walking) is a component plus a system or handler in your plugin.
-2. Game code runs only in systems and command/action handlers, through `me`, and **changes only the entity it runs for**. Plugins are shared and read-only: put every per-entity value in a component.
-3. Change another entity only by sending it an action: `me.send_reliable` if it must land, `me.send` if the next tick replaces it anyway. Never store state about other entities outside your own components; they may be on another machine.
+2. Game code runs in systems and command/action handlers through `me`, and in transaction handlers through a working copy of a participant. Every callback changes only the entity it runs for. Plugins are shared and read-only. Put per-entity values in components.
+3. Send an action for an independent change to another entity. Use `me.send_reliable` if it must land and `me.send` if the next tick replaces it. Use `me.transaction(&[other_ids], proposal)` for changes that must commit together. Register one `world.transaction` handler for the proposal type. It edits each participant’s existing components and returns whether it accepts. Transactions need saved kinds and a shared Postgres store. Test them with `TestWorld::save_to`.
 4. Actions land on the next tick, wherever the target is, even mid-handoff, and are never applied twice. `send_reliable` is resent by Worldmesh until confirmed (a resent one lands late; judge it by `from.from.tick`). Don't add your own retries, acks or delays.
 5. Split abilities in two: the user's side (command handler or system: alive, cooldown, a point in reach) sends; the target's side (action handler) checks and applies.
 6. On the target's side, judge with `from.from` (sender id, group, x, y, tick: stamped by the sender's group, never by a client) and `me.position_at(from.from.tick)`. Never trust positions or ids a client put in a command.

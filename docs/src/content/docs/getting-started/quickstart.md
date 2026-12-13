@@ -59,4 +59,6 @@ The panel on the right is `@worldmesh/debug`. Try these:
 6. Press <kbd>M</kbd> for CPU, memory and traffic per process.
 7. Hurt a few bots, wait 10 seconds, then `make down` and `make example` again. They're back where they were, still hurt: they're [saved](/Worldmesh/concepts/saving/) in Postgres.
 
+With Postgres running, put two bots in view and click **Trade between two visible bots** under **Combat and bots**. One bot buys an apple from the other for one coin. The log shows the new balances when the [transaction](/Worldmesh/concepts/entities-and-actions/#transactions) commits.
+
 The [debug panel guide](/Worldmesh/guides/debug-panel/) lists every control.
