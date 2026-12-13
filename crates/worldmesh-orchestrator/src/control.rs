@@ -20,4 +20,5 @@ pub(crate) struct Checkpoint {
     pub retired: BTreeSet<GroupId>,
     pub to_recover: Vec<EntityId>,
     pub loading: BTreeMap<EntityId, GroupId>,
+    pub sessions: super::sessions::Directory,
 }

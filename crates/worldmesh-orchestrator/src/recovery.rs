@@ -85,6 +85,7 @@ mod tests {
 
     fn join(id: EntityId, gateway: u32) -> JoinRequest {
         JoinRequest {
+            owner: None,
             id,
             gateway,
             x: 0.0,

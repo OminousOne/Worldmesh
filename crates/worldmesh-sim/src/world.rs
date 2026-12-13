@@ -684,6 +684,7 @@ impl Rules {
             y: e.y,
             tick,
             components,
+            character: e.character.clone(),
         })
     }
 
@@ -698,6 +699,9 @@ impl Rules {
         // Ids below SPAWNED_ID_START are players': a saved one is somebody's character.
         let player = saved.id < SPAWNED_ID_START;
         let mut entity = Entity::new(saved.id, saved.x, saved.y, player, kind);
+        if player {
+            entity.character = saved.character.clone();
+        }
         for (name, value) in &saved.components {
             let decoded = self.component_names.get(name.as_str()).and_then(|&id| {
                 let bytes = codec::json_to_bytes(value)?;

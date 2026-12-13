@@ -5,6 +5,7 @@ use std::any::TypeId;
 use serde::{Deserialize, Serialize};
 use worldmesh_core::protocol::{EntityId, Part};
 use worldmesh_core::reliable::Handled;
+use worldmesh_store::Character;
 
 use crate::component::{AnyComponent, Bundle, Component};
 use crate::world::Rules;
@@ -19,6 +20,7 @@ pub struct Entity {
     pub y: f32,
     /// Controlled by a connected player.
     pub player: bool,
+    pub(crate) character: Option<Character>,
     pub(crate) kind: u16,
     pub(crate) components: Vec<Box<dyn AnyComponent>>,
 }
@@ -30,6 +32,7 @@ impl Entity {
             x,
             y,
             player,
+            character: None,
             kind,
             components: Vec::new(),
         }
@@ -179,6 +182,8 @@ struct WireRecord {
     kind: u16,
     parts: Vec<Part>,
     meta: Meta,
+    #[serde(default)]
+    character: Option<Character>,
 }
 
 impl Record {
@@ -193,6 +198,7 @@ impl Record {
             kind: e.kind,
             parts,
             meta: self.meta.clone(),
+            character: e.character.clone(),
         };
         worldmesh_core::codec::to_bytes(&wire)
     }
@@ -200,6 +206,7 @@ impl Record {
     pub(crate) fn decode(rules: &Rules, bytes: &[u8]) -> Option<Self> {
         let w: WireRecord = worldmesh_core::codec::from_bytes(bytes)?;
         let mut entity = Entity::new(w.id, w.x, w.y, w.player, w.kind);
+        entity.character = w.character;
         for (id, bytes) in &w.parts {
             entity.put(rules.decode_component(*id, bytes)?);
         }

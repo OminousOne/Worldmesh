@@ -44,7 +44,7 @@ Run standby orchestrators on the same NATS bus and `STORE_URL`. The Postgres lea
 
 ## Saving
 
-With `STORE_URL`, groups write the saved kinds to Postgres (each entity checked every `SAVE_EVERY_MS`, written if it changed; new ones and removals at once) and the orchestrator brings them back about 4 s after the world starts. One database per world; the table `worldmesh_entities` is created on first connect. A crash loses up to one save period of changes. Players' entities are saved if their kind is, but they aren't placed when the world starts: they wait to be claimed (#5). To start fresh, `TRUNCATE worldmesh_entities` before starting (medieval: `docker compose -f examples/medieval/docker-compose.yml down -v`). Docs: `/concepts/saving/`.
+With `STORE_URL`, groups write the saved kinds to Postgres (each entity checked every `SAVE_EVERY_MS`, written if it changed; new ones and removals at once) and the orchestrator brings them back about 4 s after the world starts. One database per world; the table `worldmesh_entities` is created on first connect. A crash loses up to one save period of changes. Players' entities are saved if their kind is, but they aren't placed when the world starts: named characters wait for their account to connect. To start fresh, `TRUNCATE worldmesh_entities` before starting (medieval: `docker compose -f examples/medieval/docker-compose.yml down -v`). Docs: `/concepts/saving/`.
 
 ## Troubleshooting
 
@@ -72,4 +72,4 @@ With `STORE_URL`, groups write the saved kinds to Postgres (each entity checked 
 - [ ] Spare cell processes running; groups scale within existing group processes.
 - [ ] NATS monitoring on, gateway `--nats-monitor` set, metrics watched.
 - [ ] `STORE_URL` on groups and the orchestrator if the game saves, passed as a secret; Postgres backed up.
-- [ ] Remember: auth is the world's `connect` function (none means anyone joins), players with an account keep their entity for `LEAVE_AFTER_MS` after a drop (route reconnects to the same gateway), and saved players aren't brought back yet.
+- [ ] Remember: auth is the world's `connect` function (none means anyone joins), named players keep their live entity for `LEAVE_AFTER_MS` and can resume through any gateway. Postgres restores saved characters by account after the grace period or a restart.

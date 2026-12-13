@@ -16,9 +16,9 @@
 //!   before it costs a player id.
 //! - A named account also gets a session: when the socket closes, the player's entity stays
 //!   in the world for `leave_after`, and a connection with the same account takes it back,
-//!   with the same entity id, in the same group, without joining again. The grace period runs
-//!   out and the entity leaves; a player who comes back on another gateway gets a new entity
-//!   and this one lets its session go at once (`PlayerBack`).
+//!   through any gateway without joining again. The holding gateway stops reporting and
+//!   commanding the entity before its replacement takes over. After the grace period, the
+//!   next connection can restore a saved character under a new entity id.
 //!
 //! The gateway runs no game code but the world's connect and join functions. Components and
 //! events pass through as bytes (decoded to JSON, by name, only for players who asked for
@@ -46,7 +46,7 @@ use crate::snapshot::Encoder;
 use worldmesh_core::config::WorldConfig;
 use worldmesh_core::protocol::{
     AckTo, Acks, Address, Assignment, ClientMsg, DebugCommand, DebugReport, EntityId, GroupCommand,
-    GroupCommandKind, JoinRequest, Kind, PlayerBack, PlayerIdRequest, PlayerIds, ProcessStats,
+    GroupCommandKind, JoinRequest, Kind, PlayerIdRequest, PlayerIds, ProcessStats, SessionChange, SessionOwner, SessionReply, SessionRequest, SessionResult, SessionStart,
     SenseDebug, ServerMsg, SnapshotEntity, SpatialViews, StreamKind, StreamMsg, ViewEntity, Viewer,
     Viewers, WireEvent,
 };
@@ -54,13 +54,13 @@ use worldmesh_core::reliable::{Target, Unconfirmed};
 use worldmesh_core::subjects::{
     entity_subject, gateway_acks_subject, gateway_ids_subject, gateway_views_subject,
     random_gateway_id, ASSIGNMENTS, DEBUG_COMMANDS, DEBUG_REPORTS, GROUP_COMMANDS, JOINS,
-    PLAYERS_BACK, PLAYER_IDS, STATS, VIEWERS,
+    session_replies_subject, PLAYER_IDS, SESSIONS, STATS, VIEWERS,
 };
 use worldmesh_sim::world::{Account, Connect, Player, Rules};
 pub mod snapshot;
 
 use worldmesh_core::shutdown::Shutdown;
-use worldmesh_core::views::{from_player, merge_view};
+use worldmesh_core::views::{from_player, from_player_sequence, merge_view};
 use worldmesh_core::{bus, codec, stats, time};
 
 /// Longest to wait after a tick boundary for every Spatial Layer Cell's views (they wait up
@@ -164,6 +164,7 @@ impl Default for GatewayOptions {
 
 /// A connected player: where to send their snapshots, and where their view is centred.
 struct Client {
+    conn: ConnId,
     tx: mpsc::UnboundedSender<Bytes>,
     at: (f32, f32),
     /// Whether their own entity was in their last view.
@@ -176,138 +177,9 @@ struct Client {
     encoder: Encoder,
 }
 
-/// Players the world named an account for: which entity each account plays, and whether its
-/// connection is still open. A session outlives the socket by `leave_after`, so a player who
-/// drops comes back to the same entity, where it stands, without joining again. Players
-/// without an account (a world with no connect function) have no session: they leave at once.
-#[derive(Default)]
-struct Sessions {
-    by_account: BTreeMap<String, Session>,
-    /// Numbers connections, so a session always names the one that owns it.
-    connections: u64,
-}
+mod sessions;
 
-/// Which connection owns a session. Only its owner may put a session away: an older
-/// connection's cleanup must not touch a session somebody else is playing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ConnId(u64);
-
-struct Session {
-    id: EntityId,
-    /// Where their view was centred, so a connection taking over looks in the right place.
-    at: (f32, f32),
-    /// When their socket closed. None while they're connected.
-    away_since: Option<Instant>,
-    /// The connection playing it.
-    owner: ConnId,
-    /// When that connection took it over (world ms), so a message about an older one of this
-    /// account's connections elsewhere can't take this one away.
-    since_ms: u64,
-    /// Closes the owning connection when another one takes the session over.
-    kick: Arc<Notify>,
-}
-
-/// A session a new connection took over.
-struct Taken {
-    id: EntityId,
-    at: (f32, f32),
-    /// Set when somebody was still connected as this account: that connection is closed.
-    kick: Option<Arc<Notify>>,
-}
-
-impl Sessions {
-    /// A number for a new connection, which then owns any session it claims or starts.
-    fn connection(&mut self) -> ConnId {
-        self.connections += 1;
-        ConnId(self.connections)
-    }
-
-    /// Take over this account's session, if it has one: the new connection plays the same
-    /// entity, where it stands, and owns the session from now on.
-    fn claim(&mut self, account: &str, conn: ConnId, kick: Arc<Notify>) -> Option<Taken> {
-        let session = self.by_account.get_mut(account)?;
-        let taken = Taken {
-            id: session.id,
-            at: session.at,
-            kick: session.away_since.is_none().then(|| session.kick.clone()),
-        };
-        session.away_since = None;
-        session.owner = conn;
-        session.since_ms = time::world_ms();
-        session.kick = kick;
-        Some(taken)
-    }
-
-    /// This account is playing `id` here, from now on.
-    fn start(
-        &mut self,
-        account: String,
-        conn: ConnId,
-        id: EntityId,
-        at: (f32, f32),
-        kick: Arc<Notify>,
-    ) {
-        self.by_account.insert(
-            account,
-            Session {
-                id,
-                at,
-                away_since: None,
-                owner: conn,
-                since_ms: time::world_ms(),
-                kick,
-            },
-        );
-    }
-
-    /// Their socket closed: the entity waits for them. Only the connection that owns the
-    /// session may do this: once another has taken the account over, that one is playing the
-    /// entity and this does nothing.
-    fn away(&mut self, account: &str, conn: ConnId, at: (f32, f32), now: Instant) {
-        if let Some(session) = self.by_account.get_mut(account) {
-            if session.owner == conn {
-                session.at = at;
-                session.away_since = Some(now);
-            }
-        }
-    }
-
-    /// The entities of sessions whose grace has run out: they leave now.
-    fn expired(&mut self, now: Instant, after: Duration) -> Vec<EntityId> {
-        let gone: Vec<(String, EntityId)> = self
-            .by_account
-            .iter()
-            .filter(|(_, s)| {
-                s.away_since
-                    .is_some_and(|since| now.duration_since(since) >= after)
-            })
-            .map(|(account, s)| (account.clone(), s.id))
-            .collect();
-        for (account, _) in &gone {
-            self.by_account.remove(account);
-        }
-        gone.into_iter().map(|(_, id)| id).collect()
-    }
-
-    /// This account started playing on another gateway at `at_ms`. Its session here goes, and
-    /// so does the entity it was holding: the player has a new one over there. The connection,
-    /// if one is still open, is closed.
-    ///
-    /// A session that started here after that message was sent is left alone: the player had
-    /// already come back, and this is news about a connection they have since left.
-    fn gone_elsewhere(
-        &mut self,
-        account: &str,
-        at_ms: u64,
-    ) -> Option<(EntityId, Option<Arc<Notify>>)> {
-        if self.by_account.get(account)?.since_ms > at_ms {
-            return None;
-        }
-        let session = self.by_account.remove(account)?;
-        let kick = session.away_since.is_none().then_some(session.kick);
-        Some((session.id, kick))
-    }
-}
+use sessions::{ConnId, Revoked, Sessions};
 
 #[derive(Clone)]
 struct AppState {
@@ -328,6 +200,8 @@ struct AppState {
     sure: Arc<Mutex<Unconfirmed>>,
     /// Accounts' sessions: entities waiting for a player to come back.
     sessions: Arc<Mutex<Sessions>>,
+    /// Serializes reports and input publication with a revocation.
+    publication: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// A gateway process.
@@ -365,6 +239,7 @@ pub async fn run(
     let (out, _) = broadcast::channel::<Bytes>(64);
     let ownership = Arc::new(Mutex::new(None::<Bytes>));
     let clients: Arc<Mutex<BTreeMap<EntityId, Client>>> = Arc::default();
+    let publication = Arc::new(tokio::sync::Mutex::new(()));
 
     // Each Spatial Layer Cell's latest views; wake the merge loop when some arrive.
     let latest: Arc<Mutex<BTreeMap<u32, SpatialViews>>> = Arc::default();
@@ -542,33 +417,17 @@ pub async fn run(
             in_use.clone(),
             nats.clone(),
         );
-        let rules = rules.clone();
+        let (rules, publication) = (rules.clone(), publication.clone());
         tasks.spawn(async move {
             // Last tick each cell's events were forwarded for, so none goes out twice.
             let mut forwarded: BTreeMap<u32, u64> = BTreeMap::new();
             loop {
                 tokio::time::sleep(time::until_next_tick()).await;
                 let tick = time::current_tick();
-                let viewers: Vec<Viewer> = clients
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|(&player, c)| Viewer {
-                        player,
-                        x: c.at.0,
-                        y: c.at.1,
-                    })
-                    .collect();
-                bus::publish(
-                    &nats,
-                    VIEWERS.to_string(),
-                    &Viewers {
-                        gateway: gateway_id,
-                        tick,
-                        viewers: viewers.clone(),
-                    },
-                )
-                .await;
+                let viewers = {
+                    let _publishing = publication.lock().await;
+                    publish_viewers(&nats, gateway_id, tick, &clients).await
+                };
                 let mut own_streams: Vec<StreamMsg> = in_use
                     .lock()
                     .unwrap()
@@ -667,7 +526,7 @@ pub async fn run(
     // confirmed in time.
     let sure: Arc<Mutex<Unconfirmed>> = Arc::default();
     {
-        let (sure, nats) = (sure.clone(), nats.clone());
+        let (sure, nats, publication) = (sure.clone(), nats.clone(), publication.clone());
         let mut acks = bus::subscribe::<Acks>(&nats, &gateway_acks_subject(gateway_id)).await?;
         tasks.spawn(async move {
             loop {
@@ -679,6 +538,7 @@ pub async fn run(
                         }
                     }
                     _ = tokio::time::sleep(time::until_next_tick()) => {
+                        let _publishing = publication.lock().await;
                         let due = {
                             let mut sure = sure.lock().unwrap();
                             let due = sure.due(time::current_tick());
@@ -699,62 +559,9 @@ pub async fn run(
         });
     }
 
-    // Accounts' sessions: each entity waits `leave_after` for its player to come back. A
-    // session that runs out means the entity leaves, as if the player had just disconnected.
     let sessions: Arc<Mutex<Sessions>> = Arc::default();
-    {
-        let (sessions, nats, sure, leave_after, drain) = (
-            sessions.clone(),
-            nats.clone(),
-            sure.clone(),
-            options.leave_after,
-            drain.clone(),
-        );
-        tasks.spawn(async move {
-            let mut every_second = tokio::time::interval(Duration::from_secs(1));
-            loop {
-                every_second.tick().await;
-                let _cleanup = drain.track();
-                let gone = sessions
-                    .lock()
-                    .unwrap()
-                    .expired(Instant::now(), leave_after);
-                for id in gone {
-                    info!(id, "a player didn't come back: their entity leaves");
-                    leave(&nats, &sure, id).await;
-                }
-            }
-        });
-    }
-    // A player who came back on another gateway: let their session here go, and the entity it
-    // was holding with it, since they have a new one over there.
-    {
-        let mut back = bus::subscribe::<PlayerBack>(&nats, PLAYERS_BACK).await?;
-        let (sessions, nats, sure, drain) =
-            (sessions.clone(), nats.clone(), sure.clone(), drain.clone());
-        tasks.spawn(async move {
-            while let Some(msg) = back.recv().await {
-                if msg.gateway == gateway_id {
-                    continue;
-                }
-                let _cleanup = drain.track();
-                let gone = sessions
-                    .lock()
-                    .unwrap()
-                    .gone_elsewhere(&msg.account, msg.at_ms);
-                let Some((id, kick)) = gone else { continue };
-                if let Some(kick) = kick {
-                    kick.notify_one();
-                }
-                info!(
-                    id,
-                    now = msg.id,
-                    "a player is on another gateway now: their entity here leaves"
-                );
-                leave(&nats, &sure, id).await;
-            }
-        });
-    }
+    let mut replies =
+        bus::subscribe::<SessionReply>(&nats, &session_replies_subject(gateway_id)).await?;
 
     let state = AppState {
         nats: nats.clone(),
@@ -769,7 +576,35 @@ pub async fn run(
         clients,
         sure: sure.clone(),
         sessions: sessions.clone(),
+        publication,
     };
+
+    {
+        let state = state.clone();
+        tasks.spawn(async move {
+            let mut every_second = tokio::time::interval(Duration::from_secs(1));
+            let mut releases = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = every_second.tick() => {
+                        let _publishing = state.publication.lock().await;
+                        let reports = state.sessions.lock().unwrap().reports();
+                        for report in reports {
+                            bus::publish(&state.nats, SESSIONS.to_owned(), &report).await;
+                        }
+                    }
+                    Some(reply) = replies.recv() => match reply.result {
+                        SessionResult::Release { id, expire } => {
+                            let state = state.clone();
+                            releases.spawn(async move { release_session(state, reply.account, reply.owner, id, expire).await });
+                        }
+                        result => state.sessions.lock().unwrap().reply(reply.owner, result),
+                    },
+                    Some(_) = releases.join_next(), if !releases.is_empty() => {}
+                }
+            }
+        });
+    }
 
     let app = Router::new()
         .route("/ws", get(ws_handler))
@@ -795,7 +630,7 @@ pub async fn run(
     })
     .await?;
     loop {
-        if sessions.lock().unwrap().by_account.is_empty()
+        if sessions.lock().unwrap().drained()
             && sure.lock().unwrap().is_empty()
             && drain.working.load(Ordering::SeqCst) == 0
         {
@@ -805,6 +640,143 @@ pub async fn run(
     }
     nats.flush().await?;
     Ok(())
+}
+
+async fn publish_viewers(
+    nats: &async_nats::Client,
+    gateway: u32,
+    tick: u64,
+    clients: &Mutex<BTreeMap<EntityId, Client>>,
+) -> Vec<Viewer> {
+    let viewers: Vec<_> = clients
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(&player, c)| Viewer {
+            player,
+            x: c.at.0,
+            y: c.at.1,
+        })
+        .collect();
+    bus::publish(
+        nats,
+        VIEWERS.to_owned(),
+        &Viewers {
+            gateway,
+            tick,
+            viewers: viewers.clone(),
+        },
+    )
+    .await;
+    viewers
+}
+
+async fn release_session(
+    state: AppState,
+    account: String,
+    owner: SessionOwner,
+    id: EntityId,
+    expire: bool,
+) {
+    let _cleanup = state.drain.track();
+    let revoked;
+    let at;
+    {
+        let _publishing = state.publication.lock().await;
+        revoked = state.sessions.lock().unwrap().revoke(&account, owner, id);
+        match &revoked {
+            Revoked::Working | Revoked::Stale => return,
+            Revoked::Done { at: previous, .. } => at = *previous,
+            Revoked::Begin(local) => {
+                at = match local {
+                    Some(local) => {
+                        let mut clients = state.clients.lock().unwrap();
+                        let at = if clients
+                            .get(&id)
+                            .is_some_and(|c| c.conn.0 == owner.connection)
+                        {
+                            clients.remove(&id).map_or(local.at, |c| c.at)
+                        } else {
+                            local.at
+                        };
+                        local.kick.notify_one();
+                        at
+                    }
+                    None => (0.0, 0.0),
+                };
+                publish_viewers(
+                    &state.nats,
+                    state.gateway,
+                    time::current_tick(),
+                    &state.clients,
+                )
+                .await;
+            }
+        }
+    }
+    if let Revoked::Begin(local) = revoked {
+        // An expired grant can have placed a saved character before the socket was installed.
+        // Expiry ends this id permanently, so the holding gateway sends Leave even then.
+        let left = expire;
+        if local.is_some() || left {
+            while state.sure.lock().unwrap().any_from(id) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if left {
+                leave(&state.nats, &state.sure, id).await;
+            }
+        }
+        // The old gateway's last report must be on the bus before the new one can start.
+        while let Err(err) = state.nats.flush().await {
+            warn!(%err, "flushing a revoked player session failed, retrying");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        state.sessions.lock().unwrap().released(owner, at, left);
+    } else if expire && matches!(revoked, Revoked::Done { left: true, .. }) {
+        // The coordinator still holds the old id in its closing state.
+        leave(&state.nats, &state.sure, id).await;
+    }
+    bus::publish(
+        &state.nats,
+        SESSIONS.to_owned(),
+        &SessionRequest {
+            account,
+            owner,
+            change: SessionChange::Released { x: at.0, y: at.1 },
+        },
+    )
+    .await;
+}
+
+async fn claim_session(
+    state: &AppState,
+    account: &str,
+    owner: SessionOwner,
+) -> Option<SessionResult> {
+    let mut waiting = state.sessions.lock().unwrap().wait(owner);
+    let request = SessionRequest {
+        account: account.to_owned(),
+        owner,
+        change: SessionChange::Claim,
+    };
+    let result = tokio::time::timeout(Duration::from_secs(12), async {
+        let mut retry = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tokio::select! {
+                result = &mut waiting => break result.ok(),
+                _ = retry.tick() => bus::publish(&state.nats, SESSIONS.to_owned(), &request).await,
+            }
+        }
+    })
+    .await;
+    if result.is_err() {
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .reply(owner, SessionResult::Superseded);
+    }
+    result.ok().flatten()
 }
 
 /// A snapshot as JSON: each entity's kind and components, and each event, by name, decoded
@@ -936,10 +908,16 @@ async fn reject(mut socket: WebSocket, reason: String) {
 
 /// Where and as what the world's join function puts a joining player, as a join request for
 /// the orchestrator.
-fn join_request(rules: &Rules, gateway: u32, player: &Player) -> Option<JoinRequest> {
+fn join_request(
+    rules: &Rules,
+    gateway: u32,
+    player: &Player,
+    owner: Option<SessionOwner>,
+) -> Option<JoinRequest> {
     let spawn = rules.join(player);
     let (kind, parts) = rules.encode_spawn(&spawn)?;
     Some(JoinRequest {
+        owner,
         id: player.id,
         gateway,
         x: spawn.x,
@@ -950,35 +928,43 @@ fn join_request(rules: &Rules, gateway: u32, player: &Player) -> Option<JoinRequ
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
-    // Only a named account has a session to come back to.
-    let session = (!account.is_empty()).then(|| account.to_string());
-    let kick = Arc::new(Notify::new());
     let conn = state.sessions.lock().unwrap().connection();
-    let taken = session
-        .as_ref()
-        .and_then(|a| state.sessions.lock().unwrap().claim(a, conn, kick.clone()));
-    if let Some(Taken {
-        kick: Some(old), ..
-    }) = &taken
-    {
-        // Somebody is connected as this account already: the new connection takes their place.
-        old.notify_one();
-    }
-    let id = match &taken {
-        Some(taken) => taken.id,
-        None => {
-            let Some(id) = state.ids.take().await else {
-                warn!(
-                    "no player ids from the orchestrator for 5 s: is it running? Turning a player away"
-                );
-                return;
-            };
-            id
+    let kick = Arc::new(Notify::new());
+    let named = (!account.is_empty()).then(|| sessions::owner(state.gateway, conn));
+    let (id, start, generation, mut at) = if let Some(owner) = named {
+        match claim_session(&state, account.as_str(), owner).await {
+            Some(SessionResult::Granted {
+                id,
+                start,
+                generation,
+                x,
+                y,
+            }) => (id, start, generation, (x, y)),
+            _ => return,
         }
+    } else {
+        let Some(id) = state.ids.take().await else {
+            warn!("no player ids from the orchestrator for 5 s");
+            return;
+        };
+        (id, SessionStart::Fresh, 0, (0.0, 0.0))
     };
     let player = Player::new(id, account);
-    let (mut sender, mut receiver) = socket.split();
+    let join = if start == SessionStart::Fresh {
+        let Some(join) = join_request(&state.rules, state.gateway, &player, named) else {
+            warn!(
+                id,
+                "the world's join function returned an unknown kind or an invalid component"
+            );
+            return;
+        };
+        at = (join.x, join.y);
+        Some(join)
+    } else {
+        None
+    };
 
+    let (mut sender, mut receiver) = socket.split();
     let welcome = ServerMsg::Welcome {
         id,
         tick_ms: time::tick_ms(),
@@ -1002,89 +988,77 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
         }
     }
 
-    let join = match &taken {
-        // Their entity is still in the world, where they left it: nothing to join.
-        Some(_) => None,
-        None => match join_request(&state.rules, state.gateway, &player) {
-            Some(join) => Some(join),
-            None => {
-                warn!(id, "the world's join function gave an unknown kind, or a component that couldn't be encoded");
-                return;
-            }
-        },
-    };
-    let at = match (&taken, &join) {
-        (Some(taken), _) => taken.at,
-        (None, Some(join)) => (join.x, join.y),
-        (None, None) => unreachable!("a connection either takes a session over or joins"),
-    };
     let mut broadcasts = state.out.subscribe();
     let (tx, mut snapshots) = mpsc::unbounded_channel::<Bytes>();
-    // Plain JSON until the client says otherwise (it sends its settings as soon as it connects).
-    let client = Client {
-        tx,
-        at,
-        present: false,
-        compact: false,
-        debug: false,
-        stats: false,
-        encoder: Encoder::new(state.config.pos_scale()),
-    };
-    state.clients.lock().unwrap().insert(id, client);
-    if let Some(join) = &join {
-        bus::publish(&state.nats, JOINS.to_string(), join).await;
-    }
-    if let Some(account) = &session {
-        if taken.is_none() {
-            state
-                .sessions
-                .lock()
-                .unwrap()
-                .start(account.clone(), conn, id, at, kick.clone());
+    {
+        let _publishing = state.publication.lock().await;
+        if let Some(owner) = named {
+            if !state.sessions.lock().unwrap().start(
+                player.account.to_string(),
+                owner,
+                id,
+                at,
+                kick.clone(),
+            ) {
+                return;
+            }
         }
-        // Tell the other gateways, so a session this player left on one of them lets go.
-        let back = PlayerBack {
-            account: account.clone(),
+        state.clients.lock().unwrap().insert(
             id,
-            gateway: state.gateway,
-            at_ms: time::world_ms(),
-        };
-        bus::publish(&state.nats, PLAYERS_BACK.to_string(), &back).await;
+            Client {
+                conn,
+                tx,
+                at,
+                present: false,
+                compact: false,
+                debug: false,
+                stats: false,
+                encoder: Encoder::new(state.config.pos_scale()),
+            },
+        );
+        if let Some(join) = &join {
+            bus::publish(&state.nats, JOINS.to_owned(), join).await;
+        }
+        if let Some(owner) = named {
+            bus::publish(
+                &state.nats,
+                SESSIONS.to_owned(),
+                &SessionRequest {
+                    account: player.account.to_string(),
+                    owner,
+                    change: SessionChange::Attached,
+                },
+            )
+            .await;
+        }
     }
-    info!(
-        id,
-        account = %player.account,
-        resumed = taken.is_some(),
-        "player connected"
-    );
+    info!(id, account = %player.account, ?start, "player connected");
     stats::PLAYERS.fetch_add(1, Ordering::Relaxed);
 
-    // Safety net: if a player vanishes (e.g. their group's process died), re-join them.
     let mut check = tokio::time::interval(Duration::from_secs(1));
     let mut missing_checks = 0u32;
-    // Another connection took this account over, or the player came back on another gateway.
-    let mut kicked = false;
+    let mut sequence = 0u32;
 
     loop {
         let outgoing = tokio::select! {
-            _ = kick.notified() => {
-                kicked = true;
-                break;
-            }
+            biased;
+            _ = kick.notified() => break,
             incoming = receiver.next() => {
-                let reply = match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        stats::WS_IN.add(text.len());
-                        handle_client_msg(&state, id, text.as_bytes()).await
-                    }
-                    Some(Ok(Message::Binary(bytes))) => {
-                        stats::WS_IN.add(bytes.len());
-                        handle_client_msg(&state, id, &bytes).await
-                    }
+                let raw = match incoming {
+                    Some(Ok(Message::Text(text))) => Bytes::copy_from_slice(text.as_bytes()),
+                    Some(Ok(Message::Binary(bytes))) => bytes,
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                    Some(Ok(_)) => None,
+                    Some(Ok(_)) => continue,
                 };
-                reply.and_then(|r| serde_json::to_vec(&r).ok()).map(Bytes::from)
+                stats::WS_IN.add(raw.len());
+                let _publishing = state.publication.lock().await;
+                if !state.clients.lock().unwrap().get(&id).is_some_and(|client| client.conn == conn) {
+                    break;
+                }
+                sequence += 1;
+                let seq = named.map(|_| (u64::from(generation) << 32) | u64::from(sequence));
+                handle_client_msg(&state, id, &raw, seq).await
+                    .and_then(|r| serde_json::to_vec(&r).ok()).map(Bytes::from)
             },
             Some(bytes) = snapshots.recv() => Some(bytes),
             update = broadcasts.recv() => match update {
@@ -1096,12 +1070,22 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
                 Err(broadcast::error::RecvError::Closed) => break,
             },
             _ = check.tick() => {
-                let present = state.clients.lock().unwrap().get(&id).is_some_and(|c| c.present);
+                let _publishing = state.publication.lock().await;
+                let present = state.clients.lock().unwrap().get(&id)
+                    .filter(|c| c.conn == conn).map(|c| c.present);
+                let Some(present) = present else { break };
                 missing_checks = if present { 0 } else { missing_checks + 1 };
                 if missing_checks >= REJOIN_AFTER_CHECKS {
-                    warn!(id, "player missing from their own view, re-joining");
-                    if let Some(join) = join_request(&state.rules, state.gateway, &player) {
-                        bus::publish(&state.nats, JOINS.to_string(), &join).await;
+                    if let Some(owner) = named {
+                        // A lost initial join is retried with the same encoded spawn.
+                        if let Some(join) = &join {
+                            bus::publish(&state.nats, JOINS.to_owned(), join).await;
+                        }
+                        bus::publish(&state.nats, SESSIONS.to_owned(), &SessionRequest {
+                            account: player.account.to_string(), owner, change: SessionChange::Missing,
+                        }).await;
+                    } else if let Some(join) = join_request(&state.rules, state.gateway, &player, None) {
+                        bus::publish(&state.nats, JOINS.to_owned(), &join).await;
                     }
                     missing_checks = 0;
                 }
@@ -1116,45 +1100,48 @@ async fn handle_socket(socket: WebSocket, state: AppState, account: Account) {
         }
     }
 
-    let at = state
-        .clients
-        .lock()
-        .unwrap()
-        .remove(&id)
-        .map_or(at, |client| client.at);
     stats::PLAYERS.fetch_sub(1, Ordering::Relaxed);
-    if kicked {
-        // Their account is playing elsewhere: that connection holds the entity now, and
-        // whoever kicked us has already dealt with it.
-        info!(id, "connection closed: taken over");
-        return;
-    }
-    if state.drain.started.load(Ordering::SeqCst) {
-        while state.sure.lock().unwrap().any_from(id) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    let _publishing = state.publication.lock().await;
+    let disconnected = {
+        let mut clients = state.clients.lock().unwrap();
+        clients
+            .get(&id)
+            .is_some_and(|c| c.conn == conn)
+            .then(|| clients.remove(&id))
+            .flatten()
+    };
+    let Some(client) = disconnected else { return };
+    if let Some(owner) = named {
+        let until = time::world_ms().saturating_add(state.options.leave_after.as_millis() as u64);
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .away(player.account.as_str(), owner, client.at, until);
+        bus::publish(
+            &state.nats,
+            SESSIONS.to_owned(),
+            &SessionRequest {
+                account: player.account.to_string(),
+                owner,
+                change: SessionChange::Away {
+                    until_ms: until,
+                    x: client.at.0,
+                    y: client.at.1,
+                },
+            },
+        )
+        .await;
+    } else {
+        drop(_publishing);
+        if state.drain.started.load(Ordering::SeqCst) {
+            while state.sure.lock().unwrap().any_from(id) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
-    }
-    match &session {
-        // Their entity waits for them, where they left it, until the grace period runs out.
-        Some(account) => {
-            state
-                .sessions
-                .lock()
-                .unwrap()
-                .away(account, conn, at, Instant::now());
-            info!(
-                id,
-                seconds = state.options.leave_after.as_secs(),
-                "player disconnected: their entity waits for them"
-            );
-        }
-        None => {
-            leave(&state.nats, &state.sure, id).await;
-            info!(id, "player disconnected");
-        }
+        leave(&state.nats, &state.sure, id).await;
     }
 }
-
 /// Subscribe to `subject` while `wanted`, and drop the subscription (unsubscribing) when not.
 async fn follow<T>(
     nats: &async_nats::Client,
@@ -1201,7 +1188,16 @@ fn early_ms(tick: u64, sub: u8, substeps: u8, now_ms: u64) -> i64 {
 }
 
 /// Handle one message from a player; returns a reply for that player only, if any.
-async fn handle_client_msg(state: &AppState, id: EntityId, raw: &[u8]) -> Option<ServerMsg> {
+async fn handle_client_msg(
+    state: &AppState,
+    id: EntityId,
+    raw: &[u8],
+    seq: Option<u64>,
+) -> Option<ServerMsg> {
+    let envelope = |kind, traced| match seq {
+        Some(seq) => from_player_sequence(id, kind, traced, seq),
+        None => from_player(id, kind, traced),
+    };
     match serde_json::from_slice::<ClientMsg>(raw) {
         Ok(ClientMsg::Input { tick, sub, input }) => {
             let input = match state.rules.input_from_json(input) {
@@ -1215,8 +1211,7 @@ async fn handle_client_msg(state: &AppState, id: EntityId, raw: &[u8]) -> Option
             let sub = sub.min(substeps - 1);
             let now_ms = time::world_ms();
             let (at_tick, at_sub) = schedule_input(tick, sub, now_ms / time::tick_ms());
-            let mut env = from_player(
-                id,
+            let mut env = envelope(
                 Kind::Input {
                     at_tick,
                     sub: at_sub,
@@ -1254,7 +1249,7 @@ async fn handle_client_msg(state: &AppState, id: EntityId, raw: &[u8]) -> Option
                     return None;
                 }
             };
-            let mut env = from_player(id, Kind::Command { msg, body }, true);
+            let mut env = envelope(Kind::Command { msg, body }, true);
             env.ack = Some(AckTo::Gateway(state.gateway));
             state
                 .sure
@@ -1460,141 +1455,17 @@ mod tests {
     fn a_join_uses_the_worlds_join_function() {
         let rules = test_game::rules();
         let player = Player::new(3, Account::new("ada"));
-        let join = join_request(&rules, 1, &player).unwrap();
+        let owner = SessionOwner {
+            gateway: 1,
+            since_ms: 5,
+            connection: 9,
+        };
+        let join = join_request(&rules, 1, &player, Some(owner)).unwrap();
+        assert_eq!(join.owner, Some(owner));
         assert_eq!(
             (join.id, join.x, join.y, rules.kind_name(join.kind)),
             (3, 10.5, 10.5, "unit")
         );
-    }
-
-    fn kicker() -> Arc<Notify> {
-        Arc::new(Notify::new())
-    }
-
-    #[test]
-    fn a_player_comes_back_to_the_same_entity_where_they_left_it() {
-        let mut sessions = Sessions::default();
-        let first = sessions.connection();
-        sessions.start("ada".into(), first, 7, (30.5, 32.5), kicker());
-        sessions.away("ada", first, (12.5, 9.0), Instant::now());
-
-        let second = sessions.connection();
-        let again = sessions
-            .claim("ada", second, kicker())
-            .expect("her session");
-        assert_eq!(
-            (again.id, again.at),
-            (7, (12.5, 9.0)),
-            "same entity, where it stands"
-        );
-        assert!(again.kick.is_none(), "nobody was connected as her");
-    }
-
-    #[test]
-    fn a_newer_connection_takes_over_one_that_is_still_open() {
-        let mut sessions = Sessions::default();
-        let (first, first_kick) = (sessions.connection(), kicker());
-        sessions.start("ada".into(), first, 7, (30.5, 32.5), first_kick.clone());
-
-        let second = sessions.connection();
-        let taken = sessions
-            .claim("ada", second, kicker())
-            .expect("her session");
-        assert_eq!(taken.id, 7, "the same entity: one account, one character");
-        assert!(
-            taken
-                .kick
-                .is_some_and(|kick| Arc::ptr_eq(&kick, &first_kick)),
-            "the connection it took over is closed"
-        );
-    }
-
-    #[test]
-    fn only_the_connection_that_owns_a_session_can_put_it_away() {
-        let mut sessions = Sessions::default();
-        let first = sessions.connection();
-        sessions.start("ada".into(), first, 7, (30.5, 32.5), kicker());
-        let second = sessions.connection();
-        sessions
-            .claim("ada", second, kicker())
-            .expect("her session");
-
-        // The connection that was taken over cleans up afterwards: not its session any more.
-        sessions.away("ada", first, (1.0, 1.0), Instant::now());
-        assert!(
-            sessions
-                .expired(
-                    Instant::now() + Duration::from_secs(600),
-                    Duration::from_secs(30)
-                )
-                .is_empty(),
-            "somebody is playing as her"
-        );
-    }
-
-    #[test]
-    fn a_session_nobody_comes_back_to_lets_its_entity_leave() {
-        let mut sessions = Sessions::default();
-        let mine = sessions.connection();
-        let now = Instant::now();
-        sessions.start("ada".into(), mine, 7, (30.5, 32.5), kicker());
-        let grace = Duration::from_secs(30);
-
-        assert!(
-            sessions
-                .expired(now + Duration::from_secs(600), grace)
-                .is_empty(),
-            "connected: it never runs out"
-        );
-        sessions.away("ada", mine, (12.5, 9.0), now);
-        assert!(
-            sessions
-                .expired(now + Duration::from_secs(29), grace)
-                .is_empty(),
-            "still within the grace period"
-        );
-        assert_eq!(sessions.expired(now + grace, grace), vec![7]);
-        let next = sessions.connection();
-        assert!(
-            sessions.claim("ada", next, kicker()).is_none(),
-            "the session is gone: she joins as a new entity"
-        );
-    }
-
-    #[test]
-    fn a_player_who_comes_back_on_another_gateway_leaves_no_body_behind() {
-        let mut sessions = Sessions::default();
-        let (mine, my_kick) = (sessions.connection(), kicker());
-        sessions.start("ada".into(), mine, 7, (30.5, 32.5), my_kick.clone());
-
-        let (id, kick) = sessions
-            .gone_elsewhere("ada", u64::MAX)
-            .expect("her session");
-        assert_eq!(id, 7, "the entity she had here leaves");
-        assert!(
-            kick.is_some_and(|kick| Arc::ptr_eq(&kick, &my_kick)),
-            "and the connection here is closed"
-        );
-        assert!(
-            sessions.gone_elsewhere("ada", u64::MAX).is_none(),
-            "only once"
-        );
-    }
-
-    #[test]
-    fn news_of_a_connection_a_player_has_already_left_keeps_their_session() {
-        let mut sessions = Sessions::default();
-        let mine = sessions.connection();
-        sessions.start("ada".into(), mine, 7, (30.5, 32.5), kicker());
-
-        // She was on another gateway before this session started, and came back here.
-        assert!(
-            sessions.gone_elsewhere("ada", 0).is_none(),
-            "her session here is newer than the message"
-        );
-        let next = sessions.connection();
-        let again = sessions.claim("ada", next, kicker()).expect("still hers");
-        assert_eq!(again.id, 7);
     }
 
     #[test]

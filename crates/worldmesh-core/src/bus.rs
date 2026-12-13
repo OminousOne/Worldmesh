@@ -420,6 +420,7 @@ mod tests {
             to: None,
             kind: GroupCommandKind::Spawn {
                 entities: vec![NewEntity {
+                    character: None,
                     id: 7,
                     x: 1.0,
                     y: 2.0,
@@ -470,6 +471,27 @@ mod tests {
             from_group: 3,
             entities: vec![],
             tick: 9,
+        });
+        let owner = SessionOwner {
+            since_ms: 100,
+            gateway: 1,
+            connection: 2,
+        };
+        round_trip(&SessionRequest {
+            account: "ada".into(),
+            owner,
+            change: SessionChange::Claim,
+        });
+        round_trip(&SessionReply {
+            account: "ada".into(),
+            owner,
+            result: SessionResult::Granted {
+                id: 7,
+                start: SessionStart::Live,
+                generation: 2,
+                x: 1.0,
+                y: 2.0,
+            },
         });
         round_trip(&SpawnReceipt { tick: 9 });
         round_trip(&Heartbeat {

@@ -53,7 +53,7 @@ Start replacement capacity before sending `SIGTERM`, and wait for each process t
 
 - **Group hosts** stop taking placements. As their entities hand off, they continue forwarding actions, retrying unconfirmed spawns, and writing saves. A host with live entities waits for another host to take them.
 - **Spatial Layer Cells** wait for reassignment, forward area actions that still arrive on their old subjects, and finish their outstanding deliveries. The last cell waits for a replacement.
-- **Gateways** stop accepting connections. Existing WebSockets and their command and input retries stay up. The gateway exits after the sockets close and local reconnect grace periods end. Cross-gateway session transfer is [tracked in #38](https://github.com/OminousOne/Worldmesh/issues/38).
+- **Gateways** stop accepting connections. Existing WebSockets and their command and input retries stay up. The gateway exits after the sockets close and local reconnect grace periods end. Named players who reconnect through a replacement gateway can resume their live session.
 - **The active orchestrator** finishes publishing its control work and releases the leadership lock. A running standby can take over.
 
 Allow time for drains in your process supervisor. An immediate kill uses crash recovery instead.
@@ -82,7 +82,7 @@ Never pass `--allow-debug` to a public gateway. It lets any connected player res
 - **Network**: groups and cells only talk to NATS, and groups and the orchestrator to Postgres if the world saves. Only gateways need to be reachable from outside.
 - **Secrets**: `STORE_URL` holds the database password. Pass it as a secret, not in a committed file.
 - **Health**: gateways answer `GET /health` with `ok`.
-- **Routing**: a player's [session](/Worldmesh/reference/world/#sessions) lives on the gateway that holds it, so send a player's reconnects back to the same gateway (sticky WebSocket routing). Landing elsewhere costs them their character, not their place in the world. A gateway that stops takes its sessions with it: its players' entities are removed 3 seconds later, grace period or not.
+- **Routing**. Any gateway on the same world can resume a named player’s [session](/Worldmesh/reference/world/#sessions). If a gateway crashes, the orchestrator removes its entities after it times out. Named players can then reclaim any saved character from Postgres.
 - **Logs**: `RUST_LOG=info`, the default, logs registrations, assignments, handoffs and warnings. `RUST_LOG=worldmesh=debug` adds per-tick detail.
 
 ## What to watch
@@ -93,4 +93,4 @@ The number to watch is each group's and cell's **load**: the share of each tick 
 
 ## Not there yet
 
-A world without a [`connect` function](/Worldmesh/reference/world/#connections) lets in anyone who can reach a gateway: write one before you put a gateway on the internet. Even with one, nothing limits how often a client may connect or how much it may send ([#11](https://github.com/OminousOne/Worldmesh/issues/11)), NATS takes no credentials yet, so anything that reaches the bus can publish as any process ([#12](https://github.com/OminousOne/Worldmesh/issues/12)), players' entities aren't kept across a reconnect ([#5](https://github.com/OminousOne/Worldmesh/issues/5)), and scaling is manual. The [issues](https://github.com/OminousOne/Worldmesh/issues) track what's next.
+A world without a [`connect` function](/Worldmesh/reference/world/#connections) lets in anyone who can reach a gateway: write one before you put a gateway on the internet. Even with one, nothing limits how often a client may connect or how much it may send ([#11](https://github.com/OminousOne/Worldmesh/issues/11)), NATS takes no credentials yet, so anything that reaches the bus can publish as any process ([#12](https://github.com/OminousOne/Worldmesh/issues/12)), and scaling is manual. The [issues](https://github.com/OminousOne/Worldmesh/issues) track what's next.

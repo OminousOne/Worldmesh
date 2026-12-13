@@ -456,7 +456,7 @@ impl GroupWorld {
                     {
                         continue;
                     }
-                    let Some(entity) = self
+                    let Some(mut entity) = self
                         .rules
                         .new_entity(n.id, n.x, n.y, n.player, n.kind, &n.parts)
                     else {
@@ -468,6 +468,10 @@ impl GroupWorld {
                         continue;
                     };
                     if n.player {
+                        entity.character = n.character.map(|c| worldmesh_store::Character {
+                            account: c.account,
+                            started_ms: c.started_ms,
+                        });
                         info!(id = n.id, x = n.x, y = n.y, "player joined");
                     }
                     self.entities.insert(
@@ -731,16 +735,26 @@ impl GroupWorld {
             }
             let later = inputs.split_off(&(tick + 1, 0));
             let now = std::mem::replace(inputs, later);
-            if let (Some(newest), Some(r)) = (
-                now.values().map(|(seq, _)| *seq).max(),
-                self.entities.get_mut(&id),
-            ) {
-                r.meta.input_seq = r.meta.input_seq.max(newest);
-            }
+            let Some(record) = self.entities.get_mut(&id) else {
+                continue;
+            };
+            let applied = record.meta.input_seq;
+            let mut newest = applied;
             let list: Due = now
                 .into_iter()
-                .map(|((at, sub), (_, bytes))| (if at < tick { 0 } else { sub }, bytes))
+                .filter_map(|((at, sub), (seq, bytes))| {
+                    // Keep the order of scheduled sub-steps within one connection. Once a
+                    // newer connection has applied an input, skip the old owner's pending inputs.
+                    if seq <= applied
+                        || (record.entity.character.is_some() && seq >> 32 < newest >> 32)
+                    {
+                        return None;
+                    }
+                    newest = newest.max(seq);
+                    Some((if at < tick { 0 } else { sub }, bytes))
+                })
                 .collect();
+            record.meta.input_seq = newest;
             if !list.is_empty() {
                 due.insert(id, list);
             }

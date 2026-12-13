@@ -333,7 +333,12 @@ impl TestWorld {
         player: EntityId,
         account: impl Into<Account>,
     ) -> EntityId {
-        let spawn = self.rules.join(&Player::new(player, account.into()));
+        let account = account.into();
+        let character = (!account.is_empty()).then(|| worldmesh_core::protocol::Character {
+            account: account.to_string(),
+            started_ms: self.tick * worldmesh_core::time::tick_ms(),
+        });
+        let spawn = self.rules.join(&Player::new(player, account));
         let (kind, parts) = self
             .rules
             .encode_spawn(&spawn)
@@ -341,6 +346,7 @@ impl TestWorld {
         self.place(
             group,
             NewEntity {
+                character,
                 id: player,
                 x: spawn.x,
                 y: spawn.y,
@@ -361,6 +367,7 @@ impl TestWorld {
         self.place(
             group,
             NewEntity {
+                character: None,
                 id,
                 x: spawn.x,
                 y: spawn.y,

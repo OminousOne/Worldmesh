@@ -530,6 +530,7 @@ impl<'a> Me<'a> {
     pub fn spawn(&mut self, spawn: Spawn) {
         if let Some((kind, parts)) = self.rules.encode_spawn(&spawn) {
             self.requests.spawns.push(NewEntity {
+                character: None,
                 id: 0,
                 x: spawn.x,
                 y: spawn.y,

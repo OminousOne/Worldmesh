@@ -384,20 +384,66 @@ pub struct DebugCommand {
     pub set_loss: Option<u8>,
 }
 
-/// Gateway -> every gateway: this account is playing here now, as entity `id`. A gateway
-/// holding the same account's session lets it go without removing its entity, so a player who
-/// comes back on another gateway leaves no body standing on this one.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PlayerBack {
-    pub account: String,
-    pub id: EntityId,
-    /// The gateway they're on now (which ignores its own message).
+/// Which gateway connection is allowed to report and control a named player's entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SessionOwner {
+    pub since_ms: u64,
     pub gateway: u32,
-    /// When that connection started (world ms). A gateway whose session for this account
-    /// started later keeps it: the player has come back here since, and this is news about a
-    /// connection they have already left.
-    #[serde(default)]
-    pub at_ms: u64,
+    pub connection: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRequest {
+    pub account: String,
+    pub owner: SessionOwner,
+    pub change: SessionChange,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SessionChange {
+    Claim,
+    Attached,
+    Away { until_ms: u64, x: f32, y: f32 },
+    Released { x: f32, y: f32 },
+    Missing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionStart {
+    Fresh,
+    Live,
+    Saved,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionReply {
+    pub account: String,
+    pub owner: SessionOwner,
+    pub result: SessionResult,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SessionResult {
+    Granted {
+        id: EntityId,
+        start: SessionStart,
+        generation: u32,
+        x: f32,
+        y: f32,
+    },
+    /// Stop sending from this connection. Only expiration permits a Leave.
+    Release {
+        id: EntityId,
+        expire: bool,
+    },
+    Superseded,
+}
+
+/// The account owning a saved character and the time this incarnation was created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Character {
+    pub account: String,
+    pub started_ms: u64,
 }
 
 /// Gateway -> orchestrator: a player connected. Where they appear and as what come from the
@@ -415,6 +461,9 @@ pub struct JoinRequest {
     /// Components on top of the kind's.
     #[serde(default)]
     pub parts: Vec<Part>,
+    /// Present for a named session. Delayed joins from a former owner are ignored.
+    #[serde(default)]
+    pub owner: Option<SessionOwner>,
 }
 
 /// Gateway -> orchestrator, about once a second: how many player ids it wants (0: none just
@@ -486,6 +535,8 @@ pub struct NewEntity {
     /// Components on top of the kind's.
     #[serde(default)]
     pub parts: Vec<Part>,
+    #[serde(default)]
+    pub character: Option<Character>,
 }
 
 // ---- Envelopes: anything aimed at something ----

@@ -53,7 +53,11 @@ pub fn merge_view(
 
 /// An envelope from a player (through a gateway) to their own entity.
 pub fn from_player(id: EntityId, kind: Kind, traced: bool) -> Envelope {
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    from_player_sequence(id, kind, traced, SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+/// A named session uses a sequence that continues across gateway changes.
+pub fn from_player_sequence(id: EntityId, kind: Kind, traced: bool, seq: u64) -> Envelope {
     let trace = if traced {
         codec::splitmix64(seq ^ (u64::from(id) << 40))
     } else {

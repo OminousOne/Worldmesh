@@ -46,6 +46,7 @@ use worldmesh_store::{ControlLease, Store};
 
 mod control;
 mod recovery;
+mod sessions;
 
 use recovery::{Lookup, Lost, PlayerJoin, Recovery};
 
@@ -313,6 +314,7 @@ struct Orchestrator {
     fake_loss: u8,
     /// Where saved entities are, if the world saves.
     store: Option<Arc<dyn Store>>,
+    sessions: sessions::Directory,
     loading: Loading,
     /// Checkpoints requested from a group, until it reports them.
     pending_loads: BTreeMap<EntityId, LoadRequest>,
@@ -341,6 +343,7 @@ impl Orchestrator {
                     .map(|(&id, p)| (id, (p.gateway, p.first_tick)))
                     .collect(),
                 retired: self.retired.clone(),
+                sessions: self.sessions.clone(),
                 to_recover: self.recovery.lost.keys().copied().collect(),
                 loading: self
                     .pending_loads
@@ -370,6 +373,9 @@ impl Orchestrator {
         self.unconfirmed_placements = state.placed;
         self.confirmed_spawns = state.accepted;
         self.retired = state.retired;
+        self.sessions = state.sessions;
+        self.gateways
+            .extend(self.sessions.gateways().map(|id| (id, now)));
         for (id, (gateway, first_tick)) in state.players {
             self.players.insert(
                 id,
@@ -892,6 +898,12 @@ impl Orchestrator {
     }
 
     fn join(&mut self, join: JoinRequest) {
+        if !self.sessions.note_join(&join) {
+            return;
+        }
+        if join.owner.is_some() {
+            self.checkpoint_dirty = true;
+        }
         let now = Instant::now();
         if join.gateway != 0 {
             self.gateways.insert(join.gateway, now);
@@ -932,6 +944,7 @@ impl Orchestrator {
                 self.pending_joins.insert(id, join);
             } else {
                 joins.push(NewEntity {
+                    character: self.sessions.character(id),
                     id,
                     x: join.x,
                     y: join.y,
@@ -955,12 +968,13 @@ impl Orchestrator {
             .collect();
         for gateway in stopped {
             self.gateways.remove(&gateway);
-            let players: Vec<EntityId> = self
+            let mut players: BTreeSet<EntityId> = self
                 .players
                 .iter()
                 .filter(|(_, p)| p.gateway == gateway)
                 .map(|(&id, _)| id)
                 .collect();
+            players.extend(self.sessions.abandon(gateway));
             warn!(
                 gateway = format!("{gateway:08x}"),
                 players = players.len(),
@@ -980,6 +994,7 @@ impl Orchestrator {
         let members = &self.members;
         self.players.retain(|id, player| {
             members.contains_key(id)
+                || self.sessions.holds(*id)
                 || self.recovery.lost.contains_key(id)
                 || self.pending_loads.contains_key(id)
                 || now.duration_since(player.last_join) < Duration::from_secs(10)
@@ -1320,6 +1335,11 @@ async fn run_leader(
     let mut heartbeats = bus::subscribe::<Heartbeat>(&nats, HEARTBEATS).await?;
     let mut debug = bus::subscribe::<DebugCommand>(&nats, DEBUG_COMMANDS).await?;
     let mut joins = bus::subscribe::<JoinRequest>(&nats, JOINS).await?;
+    let mut sessions = bus::subscribe::<worldmesh_core::protocol::SessionRequest>(
+        &nats,
+        worldmesh_core::subjects::SESSIONS,
+    )
+    .await?;
     let mut group_commands = bus::subscribe::<GroupCommand>(&nats, GROUP_COMMANDS).await?;
     let mut spawns = bus::subscribe::<SpawnRequest>(&nats, SPAWNS).await?;
     let mut id_requests = bus::subscribe::<PlayerIdRequest>(&nats, PLAYER_IDS).await?;
@@ -1350,6 +1370,7 @@ async fn run_leader(
         moves_sent: BTreeMap::new(),
         placements: BTreeMap::new(),
         pending_joins: BTreeMap::new(),
+        sessions: sessions::Directory::default(),
         // Start somewhere new each run, so a restarted orchestrator doesn't reuse recent ids.
         next_spawn_id: SPAWNED_ID_START + ((time::world_ms() / 100) as u32 & 0x3FFF_FFFF),
         player_ids: PlayerIdBook::default(),
@@ -1384,6 +1405,7 @@ async fn run_leader(
     let (index_tx, mut index_rx) = tokio::sync::mpsc::unbounded_channel();
     let (lookup_tx, mut lookup_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut last_cleanup = Instant::now();
+    let mut last_sessions = Instant::now();
     let mut last_publish = Instant::now();
     let mut last_lease_check = Instant::now();
     let started = Instant::now();
@@ -1405,6 +1427,12 @@ async fn run_leader(
             }
             Some(hb) = heartbeats.recv() => o.heartbeat(hb),
             Some(join) = joins.recv() => o.join(join),
+            Some(request) = sessions.recv() => {
+                let grace = if o.term > 1 { TAKEOVER_GRACE } else { ID_GRACE };
+                if started.elapsed() >= grace {
+                    o.session_request(request).await?;
+                }
+            },
             Some(cmd) = group_commands.recv() => {
                 if let GroupCommandKind::Leave { id } = cmd.kind {
                     o.player_left(id);
@@ -1497,6 +1525,10 @@ async fn run_leader(
         o.placements
             .retain(|_, (_, placed)| now.duration_since(*placed) < PROCESS_TIMEOUT * 2);
         o.drop_stopped_gateways(now).await;
+        if now.duration_since(last_sessions) >= Duration::from_millis(250) {
+            last_sessions = now;
+            o.service_sessions().await?;
+        }
         o.hosts
             .retain(|_, (seen, _)| now.duration_since(*seen) < PROCESS_TIMEOUT);
         o.spatial.retain(|id, seen| {

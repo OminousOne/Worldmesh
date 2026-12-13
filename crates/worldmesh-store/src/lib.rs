@@ -44,6 +44,13 @@ pub const SPAWNED_ID_START: EntityId = 1 << 31;
 /// A future a [`Store`] returns.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Stable account identity and the start of its current character incarnation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Character {
+    pub account: String,
+    pub started_ms: u64,
+}
+
 /// An entity as stored: everything needed to bring it back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedEntity {
@@ -56,6 +63,9 @@ pub struct SavedEntity {
     pub tick: u64,
     /// Every component, by name, as JSON.
     pub components: BTreeMap<String, Value>,
+    /// Older checkpoints and anonymous players have no account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<Character>,
 }
 
 /// A saved entity's location and checkpoint tick.
@@ -141,6 +151,17 @@ pub trait Store: Send + Sync + 'static {
         self.read(ids)
     }
 
+    /// Claim the current account checkpoint under a newly allocated player id.
+    /// Retrying with the same identity and id returns the same checkpoint.
+    fn claim_character(
+        &self,
+        _character: Character,
+        _id: EntityId,
+        _tick: u64,
+    ) -> BoxFuture<'_, Result<Option<Checkpoint>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Forget removal markers older than this. Returns how many.
     fn forget_removed(&self, older_than: Duration) -> BoxFuture<'_, Result<u64>>;
 
@@ -209,6 +230,7 @@ pub(crate) mod tests {
 
     pub fn saved(id: EntityId, tick: u64, hp: i64) -> SavedEntity {
         SavedEntity {
+            character: None,
             id,
             kind: "bot".into(),
             x: 1.5,
@@ -463,6 +485,86 @@ pub(crate) mod tests {
         assert_eq!(entries[0].decision, Decision::Aborted);
         assert_eq!(entries[1].decision, Decision::Pending);
         assert_eq!(store.read(vec![42]).await.unwrap(), [saved(42, 110, 0)]);
+    }
+
+    pub async fn account_checkpoints_survive_reuse_of_the_players_id(store: &dyn Store) {
+        let account = |started_ms| Character {
+            account: "test-ada".into(),
+            started_ms,
+        };
+        let mut first = saved(51, 100, 73);
+        first.character = Some(account(90));
+        store
+            .write(vec![Change::Save(first.clone())])
+            .await
+            .unwrap();
+        // An id can later be assigned to another player. That must not hide the character.
+        store
+            .write(vec![Change::Save(saved(51, 110, 12))])
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .claim_character(account(150), 52, 120)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            52
+        );
+        let second = store.read(vec![52]).await.unwrap().pop().unwrap();
+        assert_eq!(second.components, first.components);
+        assert_eq!(second.character, Some(account(150)));
+        assert_eq!(
+            store
+                .claim_character(account(150), 52, 121)
+                .await
+                .unwrap()
+                .unwrap()
+                .tick,
+            120
+        );
+
+        // A late save from an earlier incarnation cannot take the account back.
+        first.tick = 140;
+        first
+            .components
+            .insert("health".into(), json!({"hp": 1, "max": 100}));
+        store.write(vec![Change::Save(first)]).await.unwrap();
+        store
+            .claim_character(account(200), 53, 150)
+            .await
+            .unwrap()
+            .unwrap();
+        let third = store.read(vec![53]).await.unwrap().pop().unwrap();
+        assert_eq!(third.components, second.components);
+        assert_eq!(third.character, Some(account(200)));
+        assert!(store
+            .index()
+            .await
+            .unwrap()
+            .iter()
+            .all(|(id, ..)| *id >= SPAWNED_ID_START));
+
+        store
+            .write(vec![Change::Remove { id: 53, tick: 160 }])
+            .await
+            .unwrap();
+        assert!(store
+            .claim_character(account(250), 54, 170)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn legacy_checkpoints_have_no_account_to_claim() {
+        let mut row = serde_json::to_value(saved(7, 100, 42)).unwrap();
+        row.as_object_mut().unwrap().remove("character");
+        assert!(serde_json::from_value::<SavedEntity>(row)
+            .unwrap()
+            .character
+            .is_none());
     }
 
     #[test]

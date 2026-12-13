@@ -22,9 +22,14 @@ pub fn spawn_receipt_subject(group: u32) -> String {
     format!("control.spawns.{group}.receipt")
 }
 
-/// Gateway -> every gateway: an account is playing on the gateway that published it, so any
-/// other gateway holding that account's session lets it go.
-pub const PLAYERS_BACK: &str = "gateway.all.back";
+/// Gateways -> orchestrator: claim, release or renew a named session.
+pub const SESSIONS: &str = "control.sessions";
+
+/// Orchestrator -> one gateway: a session grant or revocation.
+pub fn session_replies_subject(gateway: u32) -> String {
+    format!("control.sessions.{gateway}")
+}
+
 /// Orchestrator or gateway -> groups: spawn, release, leave.
 pub const GROUP_COMMANDS: &str = "control.groups";
 /// Orchestrator -> group processes: start or stop groups (a process can run any number).

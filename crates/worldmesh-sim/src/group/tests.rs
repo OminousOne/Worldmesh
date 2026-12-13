@@ -43,6 +43,7 @@ fn world(id: u32) -> GroupWorld {
 /// A "unit" (the test game's only kind) at (x, y).
 fn spawn_at(w: &mut GroupWorld, id: u32, x: f32, y: f32, player: bool) {
     let n = NewEntity {
+        character: None,
         id,
         x,
         y,
@@ -322,6 +323,7 @@ fn a_late_handoff_for_a_departed_player_is_dropped() {
 fn commands_for_another_group_are_ignored() {
     let mut w = world(1);
     let n = NewEntity {
+        character: None,
         id: 3,
         x: 30.5,
         y: 30.5,
@@ -620,6 +622,7 @@ fn questions_go_with_the_reports_and_answers_show_up_in_nearby() {
     let mut w = asking_world();
     for (id, x) in [(1, 10.0), (2, 12.0)] {
         let n = NewEntity {
+            character: None,
             id,
             x,
             y: 10.0,
@@ -1123,6 +1126,7 @@ fn a_player_of_a_saved_kind_is_saved_like_any_other_entity() {
 fn a_restored_player_entity_is_a_players_again() {
     let mut w = world(1);
     let saved = SavedEntity {
+        character: None,
         id: 7, // below SPAWNED_ID_START: somebody's character
         kind: "unit".into(),
         x: 3.5,
@@ -1204,6 +1208,7 @@ fn restored_entities_come_back_exactly_and_ones_already_here_are_skipped() {
 fn a_saved_entity_gets_components_its_kind_gained_and_loses_ones_the_game_dropped() {
     let rules = rules();
     let mut saved = SavedEntity {
+        character: None,
         id: 5,
         kind: "unit".into(),
         x: 1.5,
@@ -1290,6 +1295,7 @@ fn a_restored_checkpoint_ignores_old_actions_and_late_handoffs_from_a_dead_group
     assignment.retired_groups.push(1);
     surviving.set_assignment(&assignment);
     let saved = SavedEntity {
+        character: None,
         id,
         kind: "unit".into(),
         x: 3.5,
@@ -1382,4 +1388,38 @@ fn a_reliable_area_action_follows_a_moved_entity_once_after_lost_messages() {
     assert_eq!(new.entity(11).unwrap().get::<Health>(), Some(&Health(75)));
     assert_eq!(new.entity(12).unwrap().get::<Health>(), Some(&Health(100)));
     assert_eq!(old.unconfirmed(), 0);
+}
+
+#[test]
+fn a_new_gateway_input_is_newer_than_an_old_input_scheduled_for_later() {
+    let (mut old, mut new) = (world(1), world(2));
+    spawn_at(&mut old, 1, 10.0, 10.0, true);
+    old.entities.get_mut(&1).unwrap().entity.character = Some(worldmesh_store::Character {
+        account: "ada".into(),
+        started_ms: 1,
+    });
+    old.receive(input(1, (1 << 32) | 7, -1.0, 0.0, 1003, 0));
+    old.step(1000);
+    hand_off(&mut old, &mut new, 1, 1000);
+    assert_eq!(
+        new.entity(1).unwrap().character.as_ref().unwrap().account,
+        "ada",
+    );
+
+    let mut fresh = input(1, (2 << 32) | 1, 1.0, 0.0, 1002, 0);
+    fresh.ack = Some(AckTo::Gateway(77));
+    // The first send and the first confirmation are both lost.
+    new.receive(fresh.clone());
+    new.step(1002);
+    new.receive(fresh);
+    new.step(1003);
+    assert_eq!(
+        x(&new, 1),
+        12.0,
+        "the old input cannot undo the new direction"
+    );
+    let acks = new.take_acks();
+    assert!(acks
+        .iter()
+        .any(|(_, acks)| acks.envelopes == [(1, (2 << 32) | 1); 2]));
 }

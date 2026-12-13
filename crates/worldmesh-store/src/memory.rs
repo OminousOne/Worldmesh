@@ -8,18 +8,30 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::transactions::{Decision, Exchange, Transaction};
-use crate::{BoxFuture, Change, EntityId, SavedEntity, Store};
+use crate::{BoxFuture, Change, Character, Checkpoint, EntityId, SavedEntity, Store};
 
 struct Row {
     tick: u64,
     /// None: removed.
     saved: Option<SavedEntity>,
     at: Instant,
+    character: Option<Character>,
+}
+
+struct CharacterRow {
+    order: (u64, EntityId, u64),
+    saved: Option<SavedEntity>,
+}
+
+#[derive(Default)]
+struct Rows {
+    entities: BTreeMap<EntityId, Row>,
+    characters: BTreeMap<String, CharacterRow>,
 }
 
 #[derive(Default)]
 pub struct MemoryStore {
-    rows: Mutex<BTreeMap<EntityId, Row>>,
+    rows: Mutex<Rows>,
     journal: Mutex<BTreeMap<String, Transaction>>,
 }
 
@@ -27,16 +39,17 @@ impl MemoryStore {
     /// Every saved entity that wasn't removed, by id (for tests).
     pub fn entities(&self) -> Vec<SavedEntity> {
         let rows = self.rows.lock().unwrap();
-        rows.values().filter_map(|r| r.saved.clone()).collect()
+        rows.entities.values().filter_map(|r| r.saved.clone()).collect()
     }
 
     fn apply(&self, changes: Vec<Change>) {
         Self::apply_rows(&mut self.rows.lock().unwrap(), changes);
     }
 
-    fn apply_rows(rows: &mut BTreeMap<EntityId, Row>, changes: impl IntoIterator<Item = Change>) {
+    fn apply_rows(rows: &mut Rows, changes: impl IntoIterator<Item = Change>) {
         for c in changes {
-            if rows.get(&c.id()).is_some_and(|r| r.tick > c.tick()) {
+            let previous = rows.entities.get(&c.id());
+            if previous.is_some_and(|r| r.tick > c.tick()) {
                 continue;
             }
             let (id, tick) = (c.id(), c.tick());
@@ -44,8 +57,36 @@ impl MemoryStore {
                 Change::Save(e) => Some(e),
                 Change::Remove { .. } => None,
             };
+            let character = match &saved {
+                Some(saved) => saved.character.clone(),
+                None => previous.and_then(|r| r.character.clone()),
+            };
+            if let Some(key) = character.as_ref().filter(|_| id < crate::SPAWNED_ID_START) {
+                let order = (key.started_ms, id, tick);
+                if rows
+                    .characters
+                    .get(&key.account)
+                    .is_none_or(|row| row.order <= order)
+                {
+                    rows.characters.insert(
+                        key.account.clone(),
+                        CharacterRow {
+                            order,
+                            saved: saved.clone(),
+                        },
+                    );
+                }
+            }
             let at = Instant::now();
-            rows.insert(id, Row { tick, saved, at });
+            rows.entities.insert(
+                id,
+                Row {
+                    tick,
+                    saved,
+                    at,
+                    character,
+                },
+            );
         }
     }
 }
@@ -74,17 +115,51 @@ impl Store for MemoryStore {
             let rows = self.rows.lock().unwrap();
             Ok(ids
                 .iter()
-                .filter_map(|id| rows.get(id)?.saved.clone())
+                .filter_map(|id| rows.entities.get(id)?.saved.clone())
                 .collect())
+        })
+    }
+
+    fn claim_character(
+        &self,
+        character: Character,
+        id: EntityId,
+        tick: u64,
+    ) -> BoxFuture<'_, Result<Option<Checkpoint>>> {
+        Box::pin(async move {
+            anyhow::ensure!(id < crate::SPAWNED_ID_START, "character needs a player id");
+            let mut rows = self.rows.lock().unwrap();
+            let Some(mut saved) = rows
+                .characters
+                .get(&character.account)
+                .and_then(|row| row.saved.clone())
+            else {
+                return Ok(None);
+            };
+            if saved.id != id || saved.character.as_ref() != Some(&character) {
+                saved.id = id;
+                saved.tick = saved.tick.max(tick);
+                saved.character = Some(character);
+                anyhow::ensure!(
+                    !rows
+                        .entities
+                        .get(&id)
+                        .is_some_and(|row| row.tick > saved.tick),
+                    "new player id already holds a newer checkpoint"
+                );
+                Self::apply_rows(&mut rows, [Change::Save(saved.clone())]);
+            }
+            Ok(Some(Checkpoint::from(&saved)))
         })
     }
 
     fn forget_removed(&self, older_than: Duration) -> BoxFuture<'_, Result<u64>> {
         Box::pin(async move {
             let mut rows = self.rows.lock().unwrap();
-            let before = rows.len();
-            rows.retain(|_, r| r.saved.is_some() || r.at.elapsed() < older_than);
-            Ok((before - rows.len()) as u64)
+            let before = rows.entities.len();
+            rows.entities
+                .retain(|_, r| r.saved.is_some() || r.at.elapsed() < older_than);
+            Ok((before - rows.entities.len()) as u64)
         })
     }
 
@@ -110,7 +185,7 @@ impl Store for MemoryStore {
                     let changes = entry.advance(exchange.tick, &exchange.votes);
                     if changes
                         .iter()
-                        .any(|s| rows.get(&s.id).is_some_and(|r| r.tick >= s.tick))
+                        .any(|s| rows.entities.get(&s.id).is_some_and(|r| r.tick >= s.tick))
                     {
                         entry.abort();
                     } else {
@@ -143,7 +218,7 @@ impl Store for MemoryStore {
             Ok(ids
                 .into_iter()
                 .filter_map(|id| {
-                    let row = rows.get_mut(&id)?;
+                    let row = rows.entities.get_mut(&id)?;
                     let saved = row.saved.as_mut()?;
                     row.tick = row.tick.max(tick);
                     saved.tick = row.tick;
@@ -179,5 +254,6 @@ mod tests {
         crate::tests::behaves(&store).await;
         crate::tests::transactions_are_atomic(&store).await;
         crate::tests::recovers_only_the_requested_checkpoints(&store).await;
+        crate::tests::account_checkpoints_survive_reuse_of_the_players_id(&store).await;
     }
 }
