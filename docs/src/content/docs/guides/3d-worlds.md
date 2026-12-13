@@ -5,6 +5,12 @@ description: Configure a 3D world and use depth in spatial queries, actions, and
 
 Use `WorldConfig::new_3d(width, height, depth)` for a 3D world. Positions are floating-point tile coordinates on all three axes, from zero up to each dimension. Use z for altitude and map it to your renderer's up axis. Your game supplies movement, collision, camera, and rendering.
 
+## Fly the example
+
+From the repository root, run `make flight` with Docker running, then open [Flight Deck](http://localhost:5174). Fly with **W A S D**, climb with **E**, and descend with **Q**. Choose **Open second pilot** and climb above altitude 32 to see the Spatial Layer Cell change. Keep climbing to leave the other pilot's view, then descend to return. The **Prediction** toggle shows how Worldmesh draws your own drone from predicted movement or received snapshots. [Example source and controls](https://github.com/OminousOne/Worldmesh/tree/main/examples/flight)
+
+## Configure your world
+
 ```rust
 use worldmesh::{Bundle, Spawn, ViewShape, World, WorldConfig};
 

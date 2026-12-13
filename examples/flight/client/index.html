@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0e151c" />
+    <link rel="icon" href="data:," />
+    <title>Flight Deck | Worldmesh</title>
+  </head>
+  <body>
+    <main class="deck">
+      <header class="header">
+        <div>
+          <a class="wordmark" href="https://ominousone.github.io/Worldmesh/guides/3d-worlds/">Worldmesh</a>
+          <h1>Flight Deck</h1>
+        </div>
+        <div class="header-actions">
+          <span class="connection" role="status" id="connection" data-state="connecting">Connecting</span>
+          <a class="wingman" href="./" target="_blank" rel="noopener">Open second pilot <span aria-hidden="true">↗</span></a>
+        </div>
+      </header>
+
+      <section class="viewport" aria-label="3D flight range">
+        <div id="scene" class="scene"></div>
+        <div class="course">
+          <p class="label">Flight course</p>
+          <p id="course" class="course-value">Gate 1 of 3</p>
+          <p id="course-hint" class="course-hint">Fly through the amber ring.</p>
+          <button id="restart" class="restart" type="button" hidden>Restart course</button>
+        </div>
+        <div class="coordinates">
+          <p class="label">Altitude</p>
+          <p class="altitude"><output id="altitude" aria-label="Altitude" aria-live="off">—</output><span> tiles</span></p>
+          <meter id="height" min="0" max="64" value="0" aria-label="Altitude in the flight range"></meter>
+          <p class="boundary" id="boundary">Cell boundary at 32</p>
+        </div>
+        <p id="graphics-error" class="graphics-error" role="alert" hidden></p>
+      </section>
+
+      <section class="readings" aria-label="Flight telemetry">
+        <dl>
+          <div><dt>Spatial cell</dt><dd id="cell">—</dd></div>
+          <div><dt>Server group</dt><dd id="group">—</dd></div>
+          <div><dt>Other drones</dt><dd id="nearby">—</dd></div>
+          <div><dt>Corrections</dt><dd id="corrections">—</dd></div>
+        </dl>
+        <label class="prediction">
+          <input id="prediction" type="checkbox" checked />
+          <span>Prediction</span>
+        </label>
+      </section>
+
+      <section class="controls" aria-label="Flight controls">
+        <div class="control-group" aria-label="Horizontal controls">
+          <span class="label">Move</span>
+          <button type="button" data-key="KeyW" aria-label="Forward (W)"><kbd>W</kbd><span>Forward</span></button>
+          <button type="button" data-key="KeyA" aria-label="Left (A)"><kbd>A</kbd><span>Left</span></button>
+          <button type="button" data-key="KeyS" aria-label="Back (S)"><kbd>S</kbd><span>Back</span></button>
+          <button type="button" data-key="KeyD" aria-label="Right (D)"><kbd>D</kbd><span>Right</span></button>
+        </div>
+        <div class="control-group vertical" aria-label="Altitude controls">
+          <span class="label">Altitude</span>
+          <button type="button" data-key="KeyE" aria-label="Climb (E)"><kbd>E</kbd><span>Climb</span></button>
+          <button type="button" data-key="KeyQ" aria-label="Descend (Q)"><kbd>Q</kbd><span>Descend</span></button>
+        </div>
+      </section>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -19,7 +19,7 @@ Worldmesh ships no game rules: no health, no movement speed, no inventory, no AI
 | Building each player's view and sending only what changed | Which components players can see |
 | Showing events to the right players | What your events look like on screen |
 
-Even walking is yours. The position belongs to Worldmesh, because it decides who can see an entity and which cell holds it, but how an input moves it is a system you write. The repository has two games built this way: `examples/hello` (tag) and `examples/medieval` (movement, combat and bots as three plugins).
+Game systems decide how input moves an entity. Worldmesh uses the resulting position to route it and determine who can see it. See `examples/hello` for tag, `examples/medieval` for movement, combat and bot plugins, and `examples/flight` for [3D drone flight](/Worldmesh/guides/3d-worlds/#fly-the-example).
 
 ## The pieces
 

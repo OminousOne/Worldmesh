@@ -1,0 +1,47 @@
+name: worldmesh-flight
+
+x-server: &server
+  image: worldmesh-flight-server
+  build:
+    context: ../..
+    dockerfile: examples/flight/Dockerfile
+    target: server
+  environment:
+    NATS_URL: nats://nats:4222
+    TICK_HZ: "20"
+  depends_on:
+    - nats
+
+services:
+  nats:
+    image: nats:latest
+
+  orchestrator:
+    <<: *server
+    command: ["orchestrator", "--groups", "2", "--spatial", "2"]
+
+  group:
+    <<: *server
+    command: ["group"]
+    deploy:
+      replicas: 2
+
+  spatial:
+    <<: *server
+    command: ["spatial"]
+    deploy:
+      replicas: 2
+
+  gateway:
+    <<: *server
+    command: ["gateway", "--listen", "0.0.0.0:8080"]
+
+  client:
+    build:
+      context: ../..
+      dockerfile: examples/flight/Dockerfile
+      target: client
+    depends_on:
+      - gateway
+    ports:
+      - "127.0.0.1:5174:80"

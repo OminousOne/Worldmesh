@@ -2514,6 +2514,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "worldmesh-flight"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tokio",
+ "worldmesh",
+]
+
+[[package]]
 name = "worldmesh-gateway"
 version = "0.1.0"
 dependencies = [
