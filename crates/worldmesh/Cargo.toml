@@ -13,6 +13,7 @@ categories = ["game-development", "network-programming"]
 [dependencies]
 anyhow.workspace = true
 async-nats.workspace = true
+axum.workspace = true
 clap.workspace = true
 tokio.workspace = true
 tracing.workspace = true

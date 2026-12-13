@@ -1306,6 +1306,7 @@ async fn run_orchestrator(
         let lease = tokio::select! {
             signal = shutdown.wait() => {
                 signal?;
+                stats::READINESS.drain();
                 return Ok(());
             }
             attempt = shared.try_control_lease() => attempt,
@@ -1327,12 +1328,16 @@ async fn run_orchestrator(
                     Err(err) => warn!(%err, "active orchestrator stopped, retrying leadership"),
                 }
             }
-            Ok(None) => {}
-            Err(err) => warn!(%err, "orchestrator leadership unavailable"),
+            Ok(None) => stats::READINESS.refresh(),
+            Err(err) => {
+                stats::READINESS.waiting("waiting for the leadership store");
+                warn!(%err, "orchestrator leadership unavailable");
+            }
         }
         tokio::select! {
             signal = shutdown.wait() => {
                 signal?;
+                stats::READINESS.drain();
                 return Ok(());
             }
             _ = tokio::time::sleep(Duration::from_millis(300)) => {}
@@ -1349,6 +1354,7 @@ async fn run_leader(
     lease: Option<Box<dyn ControlLease>>,
     shutdown: &mut Shutdown,
 ) -> Result<()> {
+    stats::READINESS.waiting("starting the active orchestrator");
     let mut group_heartbeats = bus::subscribe::<Heartbeat>(&nats, HEARTBEATS).await?;
     let mut spatial_heartbeats = bus::subscribe::<Heartbeat>(&nats, SPATIAL_HEARTBEATS).await?;
     let mut debug = bus::subscribe::<DebugCommand>(&nats, DEBUG_COMMANDS).await?;
@@ -1426,6 +1432,7 @@ async fn run_leader(
     let mut last_sessions = Instant::now();
     let mut last_publish = Instant::now();
     let mut last_lease_check = Instant::now();
+    let mut last_readiness = Instant::now();
     let started = Instant::now();
     let mut interval = tokio::time::interval(Duration::from_millis(250));
     info!(
@@ -1439,6 +1446,7 @@ async fn run_leader(
         tokio::select! {
             signal = shutdown.wait() => {
                 signal?;
+                stats::READINESS.drain();
                 o.checkpoint().await?;
                 nats.flush().await?;
                 return Ok(());
@@ -1508,6 +1516,7 @@ async fn run_leader(
         }
 
         let now = Instant::now();
+        let ready_after = if o.term > 1 { TAKEOVER_GRACE } else { ID_GRACE };
         if let Some(lease) = &o.lease {
             if now.duration_since(last_lease_check) >= Duration::from_millis(250) {
                 lease.check().await?;
@@ -1516,6 +1525,12 @@ async fn run_leader(
             if started.elapsed() < TAKEOVER_GRACE {
                 continue;
             }
+        }
+        if now.duration_since(started) >= ready_after
+            && now.duration_since(last_readiness) >= Duration::from_millis(250)
+        {
+            stats::READINESS.refresh();
+            last_readiness = now;
         }
         o.reap_groups(now);
         if started.elapsed() >= PROCESS_TIMEOUT {

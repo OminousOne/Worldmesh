@@ -68,6 +68,7 @@ Every option can also be set with the environment variable under it. Put global 
 | `--nats-credentials-file` <br /> `NATS_CREDENTIALS_FILE` | Path to a NATS `.creds` file for JWT and NKey authentication. Use this or the username and password pair. |
 | `--nats-require-tls` <br /> `NATS_REQUIRE_TLS` | Require TLS on every NATS connection. A `tls://` or `wss://` address also enables this for the server list. |
 | `--nats-ca-file` <br /> `NATS_CA_FILE` | Trust additional CA certificates in a PEM file and require TLS. Use a host name or IP covered by the server's certificate. |
+| `--observability-listen` <br /> `OBSERVABILITY_LISTEN` | HTTP address for health, readiness, and Prometheus metrics. Default `127.0.0.1:0` picks a free loopback port and logs it. See [Probes and metrics](/Worldmesh/guides/deployment/#probes-and-metrics). |
 | `--tick-hz` <br /> `TICK_HZ` | Ticks per second, the same in every process. Default `10`. |
 | `--store` <br /> `STORE_URL` | Where saved entities are kept: `postgres://user:password@host/database`. Groups save to it and the orchestrator loads from it when the world starts; the other roles ignore it. None by default: nothing is saved. See [Saving and loading](/Worldmesh/concepts/saving/). |
 | `--save-every-ms` <br /> `SAVE_EVERY_MS` | How often each saved entity is checked, and written if it changed. Default `10000`. |

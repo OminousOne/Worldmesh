@@ -39,6 +39,7 @@
 
 pub mod cli;
 mod nats;
+mod observability;
 
 pub use worldmesh_core::{bus, codec, config, protocol, stats, subjects, time, views};
 pub use worldmesh_gateway as gateway;

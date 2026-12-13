@@ -262,6 +262,8 @@ async fn run_gateway(
     limits: GatewayLimits,
 ) -> Result<()> {
     let mut shutdown = Shutdown::listen()?;
+    let listener = tokio::net::TcpListener::bind(&options.listen).await?;
+    stats::READINESS.waiting("waiting for a world assignment");
     let drain = Arc::new(Drain::default());
     let mut tasks = tokio::task::JoinSet::new();
     let config = rules.config;
@@ -366,7 +368,8 @@ async fn run_gateway(
     let in_use: Arc<Mutex<Vec<u32>>> = Arc::default();
     let mut assignments = bus::subscribe::<Assignment>(&nats, ASSIGNMENTS).await?;
     {
-        let (ownership, out, in_use) = (ownership.clone(), out.clone(), in_use.clone());
+        let (ownership, out, in_use, ids) =
+            (ownership.clone(), out.clone(), in_use.clone(), ids.clone());
         tasks.spawn(async move {
             let mut term = 0;
             while let Some(assignment) = assignments.recv().await {
@@ -377,6 +380,22 @@ async fn run_gateway(
                 bus::set_binary(assignment.binary_bus);
                 bus::set_fake_loss(assignment.fake_loss);
                 *in_use.lock().unwrap() = assignment.spatial.clone();
+                let have_group = assignment
+                    .groups
+                    .iter()
+                    .any(|id| !assignment.draining_groups.contains(id));
+                let have_cell = assignment
+                    .spatial
+                    .iter()
+                    .any(|id| !assignment.draining_spatial.contains(id));
+                if !have_group || !have_cell {
+                    stats::READINESS
+                        .waiting("waiting for a Server Entity Group and Spatial Layer Cell");
+                } else if ids.highest.load(Ordering::Relaxed) == 0 {
+                    stats::READINESS.waiting("waiting for player ids");
+                } else {
+                    stats::READINESS.refresh();
+                }
                 let Ok(encoded) = serde_json::to_vec(&ServerMsg::Ownership(assignment)) else {
                     continue;
                 };
@@ -642,7 +661,6 @@ async fn run_gateway(
         .route("/health", get(|| async { "ok" }))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(&options.listen).await?;
     info!(gateway = format!("{gateway_id:08x}"), listen = %options.listen, "gateway listening");
     let signal_drain = drain.clone();
     axum::serve(
@@ -654,6 +672,7 @@ async fn run_gateway(
             warn!(%err, "gateway shutdown signal failed");
         }
         signal_drain.started.store(true, Ordering::SeqCst);
+        stats::READINESS.drain();
         info!(
             gateway = format!("{gateway_id:08x}"),
             "gateway is draining existing connections"

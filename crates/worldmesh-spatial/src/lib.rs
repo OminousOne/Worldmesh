@@ -565,6 +565,7 @@ async fn run_cell(
     spatial_id: Option<GroupId>,
 ) -> Result<()> {
     let mut shutdown = Shutdown::listen()?;
+    stats::READINESS.waiting("waiting for a world assignment");
     let spatial_id = spatial_id
         .map(|id| id | SPATIAL_ID_BIT)
         .filter(|&id| id != SPATIAL_ID_BIT)
@@ -627,6 +628,7 @@ async fn run_cell(
             signal = shutdown.wait(), if !world.draining => {
                 signal?;
                 world.draining = true;
+                stats::READINESS.drain();
                 info!(spatial = format!("{spatial_id:04x}"), "draining Spatial Layer Cell");
                 bus::publish(&nats, SPATIAL_HEARTBEATS.to_owned(), &world.heartbeat()).await;
                 if !world.active && world.owners.as_ref().is_some_and(|owners| owners.iter().any(|&id| id != 0)) {
@@ -649,6 +651,7 @@ async fn run_cell(
                 bus::set_binary(a.binary_bus);
                 bus::set_fake_loss(a.fake_loss);
                 world.set_assignment(&a);
+                stats::READINESS.refresh();
                 if world.draining && !world.active && !a.spatial.is_empty() {
                     reassigned_at.get_or_insert_with(Instant::now);
                 } else {

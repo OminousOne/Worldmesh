@@ -14,6 +14,7 @@
 //! are the same for every process in a world.
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +25,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 pub use crate::nats::NatsOptions;
+use crate::observability::Observability;
 use worldmesh_core::protocol::GroupId;
 use worldmesh_core::time;
 use worldmesh_gateway::{GatewayLimits, GatewayOptions};
@@ -46,6 +48,10 @@ pub struct Cli {
 
     #[command(flatten)]
     pub nats: NatsOptions,
+
+    /// Private HTTP listener for /health, /ready, and /metrics.
+    #[arg(long, env = "OBSERVABILITY_LISTEN", default_value = "127.0.0.1:0")]
+    pub observability_listen: SocketAddr,
 
     /// Simulation ticks per second. Every process in the world must use the same value.
     #[arg(long, env = "TICK_HZ", default_value_t = time::DEFAULT_TICK_HZ)]
@@ -70,6 +76,7 @@ impl fmt::Debug for Cli {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Cli")
             .field("nats", &self.nats)
+            .field("observability_listen", &self.observability_listen)
             .field("tick_hz", &self.tick_hz)
             .field("store", &self.store.as_ref().map(|_| "[redacted]"))
             .field("save_every_ms", &self.save_every_ms)
@@ -151,7 +158,16 @@ pub async fn run_with(world: World, cli: Cli) -> Result<()> {
 
     let tick_ms = time::set_tick_hz(cli.tick_hz);
     info!(tick_hz = cli.tick_hz, tick_ms, "tick rate");
+    worldmesh_core::stats::READINESS.reset();
+    let role = match &cli.role {
+        Role::Group { .. } => "group-host",
+        Role::Spatial { .. } => "spatial",
+        Role::Gateway { .. } => "gateway",
+        Role::Orchestrator { .. } => "orchestrator",
+    };
+    let observability = Observability::start(cli.observability_listen, role).await?;
     let nats = cli.nats.connect(&cli.nats_url).await?;
+    observability.track_bus(&nats);
     // Checked (and frozen) the same way in every role, so a mistake shows up everywhere.
     let rules = world.build();
     let config = rules.config;

@@ -3,6 +3,7 @@
 //! second; the gateway adds NATS's numbers and forwards everything to players.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::protocol::{ProcessStats, Rate};
@@ -12,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::bus;
 
-/// Running totals of messages and bytes, reset at every report.
+/// Running totals of messages and bytes.
 pub struct Counter {
     msgs: AtomicU64,
     bytes: AtomicU64,
@@ -37,10 +38,26 @@ impl Counter {
         self.bytes.fetch_add(bytes as u64, Relaxed);
     }
 
-    fn take_rate(&self, secs: f32) -> Rate {
+    pub fn totals(&self) -> CounterSample {
+        CounterSample {
+            messages: self.msgs.load(Relaxed),
+            bytes: self.bytes.load(Relaxed),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct CounterSample {
+    pub messages: u64,
+    pub bytes: u64,
+}
+
+impl CounterSample {
+    fn rate(self, last: &mut Self, secs: f32) -> Rate {
+        let previous = std::mem::replace(last, self);
         Rate {
-            msgs: self.msgs.swap(0, Relaxed) as f32 / secs,
-            bytes: self.bytes.swap(0, Relaxed) as f32 / secs,
+            msgs: self.messages.saturating_sub(previous.messages) as f32 / secs,
+            bytes: self.bytes.saturating_sub(previous.bytes) as f32 / secs,
         }
     }
 }
@@ -68,6 +85,112 @@ pub static LOST: AtomicU64 = AtomicU64::new(0);
 static TICK_US_SUM: AtomicU64 = AtomicU64::new(0);
 static TICK_US_MAX: AtomicU64 = AtomicU64::new(0);
 static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAST_TICK_US_MAX: AtomicU64 = AtomicU64::new(0);
+static DELIVERED_ACTIONS: AtomicU64 = AtomicU64::new(0);
+static HANDOFFS: AtomicU64 = AtomicU64::new(0);
+static GROUP_RETRIES: AtomicU64 = AtomicU64::new(0);
+static GROUP_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Add a group's counters to its host's totals before reporting or retiring the group.
+pub fn record_group_work(actions: u64, handoffs: u64, retries: u64, timeouts: u64) {
+    DELIVERED_ACTIONS.fetch_add(actions, Relaxed);
+    HANDOFFS.fetch_add(handoffs, Relaxed);
+    GROUP_RETRIES.fetch_add(retries, Relaxed);
+    GROUP_TIMEOUTS.fetch_add(timeouts, Relaxed);
+}
+
+/// Counters for one process. Scraping them does not consume the debug panel's samples.
+#[derive(Default)]
+pub struct ProcessTotals {
+    pub entities: u64,
+    pub bus_in: CounterSample,
+    pub bus_out: CounterSample,
+    pub ws_in: CounterSample,
+    pub ws_out: CounterSample,
+    pub ticks: u64,
+    pub tick_seconds: f64,
+    pub max_tick_seconds: f64,
+    pub delivered_actions: u64,
+    pub handoffs: u64,
+    pub delivery_retries: u64,
+    pub delivery_timeouts: u64,
+}
+
+pub fn process_totals() -> ProcessTotals {
+    ProcessTotals {
+        entities: PLAYERS.load(Relaxed),
+        bus_in: BUS_IN.totals(),
+        bus_out: BUS_OUT.totals(),
+        ws_in: WS_IN.totals(),
+        ws_out: WS_OUT.totals(),
+        ticks: TICK_COUNT.load(Relaxed),
+        tick_seconds: TICK_US_SUM.load(Relaxed) as f64 / 1_000_000.0,
+        max_tick_seconds: LAST_TICK_US_MAX.load(Relaxed) as f64 / 1_000_000.0,
+        delivered_actions: DELIVERED_ACTIONS.load(Relaxed),
+        handoffs: HANDOFFS.load(Relaxed),
+        delivery_retries: RESENT.load(Relaxed) + GROUP_RETRIES.load(Relaxed),
+        delivery_timeouts: LOST.load(Relaxed) + GROUP_TIMEOUTS.load(Relaxed),
+    }
+}
+
+/// How long a process can report ready without a fresh assignment or control check.
+const READINESS_TTL: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy)]
+enum RoleState {
+    Waiting(&'static str),
+    ReadyUntil(Instant),
+    Draining,
+}
+
+/// Role readiness in a process running one Worldmesh role.
+pub struct Readiness(Mutex<RoleState>);
+
+impl Readiness {
+    const fn new() -> Self {
+        Self(Mutex::new(RoleState::Waiting("starting")))
+    }
+
+    pub fn reset(&self) {
+        *self.0.lock().unwrap() = RoleState::Waiting("starting");
+    }
+
+    pub fn waiting(&self, reason: &'static str) {
+        self.update(RoleState::Waiting(reason));
+    }
+
+    pub fn refresh(&self) {
+        self.update(RoleState::ReadyUntil(Instant::now() + READINESS_TTL));
+    }
+
+    pub fn drain(&self) {
+        *self.0.lock().unwrap() = RoleState::Draining;
+    }
+
+    fn update(&self, next: RoleState) {
+        let mut current = self.0.lock().unwrap();
+        if !matches!(*current, RoleState::Draining) {
+            *current = next;
+        }
+    }
+
+    /// The first reason the process cannot serve work, if any.
+    pub fn unavailable(&self, bus_connected: bool) -> Option<&'static str> {
+        self.unavailable_at(bus_connected, Instant::now())
+    }
+
+    fn unavailable_at(&self, bus_connected: bool, now: Instant) -> Option<&'static str> {
+        match *self.0.lock().unwrap() {
+            RoleState::Draining => Some("draining"),
+            _ if !bus_connected => Some("waiting for NATS"),
+            RoleState::Waiting(reason) => Some(reason),
+            RoleState::ReadyUntil(until) if now < until => None,
+            RoleState::ReadyUntil(_) => Some("waiting for fresh world state"),
+        }
+    }
+}
+
+pub static READINESS: Readiness = Readiness::new();
 
 /// A group or Spatial Layer Cell spent `took` on one tick.
 pub fn record_tick(took: Duration) {
@@ -83,6 +206,12 @@ pub fn spawn_reporter(nats: async_nats::Client, role: &'static str, id: u32) {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         let mut last = Instant::now();
         let mut last_cpu = cpu_time();
+        let mut last_bus_in = CounterSample::default();
+        let mut last_bus_out = CounterSample::default();
+        let mut last_ws_in = CounterSample::default();
+        let mut last_ws_out = CounterSample::default();
+        let mut last_kinds = [CounterSample::default(); bus::MsgKind::ALL.len()];
+        let (mut last_ticks, mut last_sum, mut last_resent, mut last_lost) = (0, 0, 0, 0);
         loop {
             interval.tick().await;
             let now = Instant::now();
@@ -99,17 +228,23 @@ pub fn spawn_reporter(nats: async_nats::Client, role: &'static str, id: u32) {
             };
             last_cpu = cpu;
 
-            let ticks = TICK_COUNT.swap(0, Relaxed);
-            let (sum, max) = (TICK_US_SUM.swap(0, Relaxed), TICK_US_MAX.swap(0, Relaxed));
+            let delta = |counter: &AtomicU64, previous: &mut u64| {
+                let current = counter.load(Relaxed);
+                current.saturating_sub(std::mem::replace(previous, current))
+            };
+            let ticks = delta(&TICK_COUNT, &mut last_ticks);
+            let sum = delta(&TICK_US_SUM, &mut last_sum);
+            let max = TICK_US_MAX.swap(0, Relaxed);
+            LAST_TICK_US_MAX.store(max, Relaxed);
             let stats = ProcessStats {
                 role: role.to_string(),
                 id,
                 cpu_pct,
                 mem_mb: rss_mb(),
-                bus_in: BUS_IN.take_rate(secs),
-                bus_out: BUS_OUT.take_rate(secs),
-                ws_in: WS_IN.take_rate(secs),
-                ws_out: WS_OUT.take_rate(secs),
+                bus_in: BUS_IN.totals().rate(&mut last_bus_in, secs),
+                bus_out: BUS_OUT.totals().rate(&mut last_bus_out, secs),
+                ws_in: WS_IN.totals().rate(&mut last_ws_in, secs),
+                ws_out: WS_OUT.totals().rate(&mut last_ws_out, secs),
                 players: PLAYERS.load(Relaxed) as u32,
                 tick_ms_avg: (ticks > 0).then(|| sum as f32 / ticks as f32 / 1000.0),
                 tick_ms_max: (ticks > 0).then(|| max as f32 / 1000.0),
@@ -118,12 +253,18 @@ pub fn spawn_reporter(nats: async_nats::Client, role: &'static str, id: u32) {
                 views: VIEWS.swap(0, Relaxed) as f32 / secs,
                 areas: AREAS.swap(0, Relaxed) as f32 / secs,
                 viewers: VIEWERS.load(Relaxed) as u32,
-                resent: RESENT.swap(0, Relaxed) as f32 / secs,
-                lost: LOST.swap(0, Relaxed) as f32 / secs,
+                resent: delta(&RESENT, &mut last_resent) as f32 / secs,
+                lost: delta(&LOST, &mut last_lost) as f32 / secs,
                 bus_kinds: bus::MsgKind::ALL
                     .iter()
                     .zip(&bus::OUT_BY_KIND)
-                    .map(|(kind, counter)| (kind.name().to_string(), counter.take_rate(secs).bytes))
+                    .zip(&mut last_kinds)
+                    .map(|((kind, counter), previous)| {
+                        (
+                            kind.name().to_string(),
+                            counter.totals().rate(previous, secs).bytes,
+                        )
+                    })
                     .collect(),
                 ..ProcessStats::default()
             };
@@ -244,4 +385,58 @@ async fn http_get(addr: &str, path: &str) -> Option<Vec<u8>> {
         .await
         .ok()
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_requires_nats_and_fresh_role_state_and_stays_off_during_a_drain() {
+        let readiness = Readiness::new();
+        let now = Instant::now();
+        assert_eq!(
+            readiness.unavailable_at(false, now),
+            Some("waiting for NATS")
+        );
+        assert_eq!(readiness.unavailable_at(true, now), Some("starting"));
+        readiness.waiting("waiting for a world assignment");
+        assert_eq!(
+            readiness.unavailable_at(true, now),
+            Some("waiting for a world assignment")
+        );
+        readiness.update(RoleState::ReadyUntil(now + READINESS_TTL));
+        assert_eq!(readiness.unavailable_at(true, now), None);
+        assert_eq!(
+            readiness.unavailable_at(false, now),
+            Some("waiting for NATS")
+        );
+        assert_eq!(
+            readiness.unavailable_at(true, now + READINESS_TTL),
+            Some("waiting for fresh world state")
+        );
+
+        readiness.drain();
+        readiness.refresh();
+        readiness.waiting("waiting for a world assignment");
+        assert_eq!(readiness.unavailable(true), Some("draining"));
+        assert_eq!(readiness.unavailable(false), Some("draining"));
+    }
+
+    #[test]
+    fn counters_keep_their_totals_when_debug_rates_are_sampled() {
+        let counter = Counter::new();
+        let mut previous = CounterSample::default();
+        counter.add(50);
+        counter.add(150);
+        let rate = counter.totals().rate(&mut previous, 2.0);
+        assert_eq!((rate.msgs, rate.bytes), (1.0, 100.0));
+        assert_eq!(counter.totals().bytes, 200);
+
+        counter.add(30);
+        let rate = counter.totals().rate(&mut previous, 1.0);
+        assert_eq!((rate.msgs, rate.bytes), (1.0, 30.0));
+        assert_eq!(counter.totals().messages, 3);
+        assert_eq!(counter.totals().bytes, 230);
+    }
 }

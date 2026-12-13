@@ -112,9 +112,31 @@ Never pass `--allow-debug` to a public gateway. It lets any connected player res
 - **Clocks**: every process works out the current tick from its system clock, so keep hosts in sync with NTP. A host a few ms off delivers a few ms early or late; one a whole tick off makes its groups lag.
 - **Network**: groups and cells only talk to NATS, and groups and the orchestrator to Postgres if the world saves. Only gateways need to be reachable from outside.
 - **Secrets**: `STORE_URL` holds the database password. Pass it as a secret, not in a committed file.
-- **Health**: gateways answer `GET /health` with `ok`.
+- **Health**. Every process has a [probe and metrics listener](#probes-and-metrics). Gateways also answer `GET /health` on the player listener.
 - **Routing**. Any gateway on the same world can resume a named player’s [session](/Worldmesh/reference/world/#sessions). If a gateway crashes, the orchestrator removes its entities after it times out. Named players can then reclaim any saved character from Postgres.
 - **Logs**: `RUST_LOG=info`, the default, logs registrations, assignments, handoffs and warnings. `RUST_LOG=worldmesh=debug` adds per-tick detail.
+
+## Probes and metrics
+
+Every role starts an HTTP listener for observability before it connects to NATS. The default `127.0.0.1:0` picks a free loopback port and logs the address as `observability endpoint listening`. For a fixed scrape target, set `OBSERVABILITY_LISTEN` or pass `--observability-listen` before the role. Give processes sharing a host separate ports.
+
+| Endpoint | Response |
+| --- | --- |
+| `GET /health` | HTTP 200 while the process can answer probes, including during startup and draining. |
+| `GET /ready` | HTTP 200 when the process is connected to NATS and ready for its role. HTTP 503 with a reason while it is waiting, disconnected, or draining. |
+| `GET /metrics` | Prometheus text metrics for this process. |
+
+Readiness follows the role's work. The gateway needs a current assignment with a Server Entity Group and Spatial Layer Cell accepting work, plus an initial allocation of player IDs. Group hosts and cells need a current assignment, including when they have spare capacity. An active orchestrator becomes ready after its startup or takeover grace period. A standby is ready while it can check for the leadership lease. Roles become unready when they stop seeing fresh world state for three seconds, lose the NATS connection, or begin draining.
+
+Point Prometheus at each process's observability address on your monitoring network. The metrics include:
+
+- `worldmesh_ready` and `worldmesh_nats_connected` for probe and connection state.
+- `worldmesh_entities` for simulated or tracked entities and `worldmesh_players` for gateway connections.
+- `worldmesh_bus_bytes_total` and `worldmesh_bus_messages_total`, split by direction, plus the corresponding WebSocket totals.
+- `worldmesh_tick_duration_seconds_sum` and `worldmesh_tick_duration_seconds_count` for cumulative tick time and count. `worldmesh_tick_duration_seconds_max` reports the longest tick in the last reporting interval.
+- `worldmesh_actions_delivered_total`, `worldmesh_handoffs_total`, `worldmesh_delivery_retries_total`, and `worldmesh_delivery_timeouts_total` for simulation and reliable delivery work.
+
+Use `rate(worldmesh_tick_duration_seconds_sum[5m]) / rate(worldmesh_tick_duration_seconds_count[5m])` for mean tick time in seconds. Scrapes read the counters independently of the debug panel's reporting intervals. [Prometheus exposition format](https://prometheus.io/docs/instrumenting/exposition_formats/)
 
 ## What to watch
 

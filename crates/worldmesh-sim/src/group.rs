@@ -1492,11 +1492,20 @@ impl GroupWorld {
 
     /// This group's numbers over the last `secs` seconds (then they start again from zero).
     pub fn take_stats(&mut self, secs: f32) -> ProcessStats {
+        let counters = self.take_counters();
+        self.stats(counters, secs)
+    }
+
+    fn take_counters(&mut self) -> Counters {
         let (resent, lost) = self.sent.take_counts();
         let (h_resent, h_lost) = self.handing_off.take_counts();
-        self.counters.resent += resent + h_resent;
-        self.counters.lost += lost + h_lost;
-        let c = std::mem::take(&mut self.counters);
+        let (f_resent, f_lost) = self.forwarded_actions.take_counts();
+        self.counters.resent += resent + h_resent + f_resent;
+        self.counters.lost += lost + h_lost + f_lost;
+        std::mem::take(&mut self.counters)
+    }
+
+    fn stats(&self, c: Counters, secs: f32) -> ProcessStats {
         let per_sec = |n: u64| n as f32 / secs;
         ProcessStats {
             role: "group".into(),
@@ -1942,12 +1951,26 @@ impl Runner {
 
 impl Drop for Runner {
     fn drop(&mut self) {
+        self.take_group_work();
         if let Some(task) = &self.transactions {
             task.abort();
         }
         if let Some(flush) = &self.departure_flush {
             flush.task.abort();
         }
+    }
+}
+
+impl Runner {
+    fn take_group_work(&mut self) -> Counters {
+        let work = self.world.take_counters();
+        stats::record_group_work(
+            work.actions_local + work.actions_received,
+            work.handoffs,
+            work.resent,
+            work.lost,
+        );
+        work
     }
 }
 
@@ -1983,6 +2006,7 @@ async fn run_host(
     saving: Option<Saving>,
 ) -> Result<()> {
     let mut shutdown = Shutdown::listen()?;
+    stats::READINESS.waiting("waiting for a world assignment");
     let host_id = random_process_id(false);
     let first = first_group
         .filter(|&id| id != 0 && !worldmesh_core::subjects::is_spatial_id(id))
@@ -2027,6 +2051,7 @@ async fn run_host(
             signal = shutdown.wait(), if !draining => {
                 signal?;
                 draining = true;
+                stats::READINESS.drain();
                 info!(process = format!("{host_id:04x}"), "draining group host");
                 bus::publish(&nats, HEARTBEATS.to_string(), &heartbeat(&runners, true, false)).await;
             }
@@ -2055,6 +2080,7 @@ async fn run_host(
                 }
             }
             assignment = Some(a);
+            stats::READINESS.refresh();
         }
         while let Ok(cmd) = hosts.try_recv() {
             if cmd.host != host_id || assignment.as_ref().is_some_and(|a| cmd.term < a.term) {
@@ -2149,7 +2175,8 @@ async fn run_host(
         if secs >= 1.0 {
             last_stats = Instant::now();
             for r in runners.values_mut() {
-                bus::publish(&nats, STATS.to_string(), &r.world.take_stats(secs)).await;
+                let work = r.take_group_work();
+                bus::publish(&nats, STATS.to_string(), &r.world.stats(work, secs)).await;
             }
         }
         stats::PLAYERS.store(
