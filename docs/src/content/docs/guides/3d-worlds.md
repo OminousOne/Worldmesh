@@ -7,7 +7,7 @@ Use `WorldConfig::new_3d(width, height, depth)` for a 3D world. Positions are fl
 
 ## Play the medieval example in 3D
 
-Run `make example-3d` from the repository root and open [Medieval 3D](http://localhost:5174). The 3D client uses the same town, movement and wall collisions, swords, bows, fireballs, bots, and transactions as the isometric example. Open a second player to see the same world from another tab.
+Run `make example-3d` from the repository root and open [Medieval 3D](http://localhost:5174/3d.html). The 3D client uses the same town, movement and wall collisions, swords, bows, fireballs, bots, and transactions as the isometric example. Vite reloads the client when its source changes. Open a second player to see the same world from another tab.
 
 Move with **WASD** or hold the left mouse button. Right-click to select an opponent, **Q** to switch between sword and bow, **F** to cast a fireball at the cursor, and **Escape** to clear your target. Drag with the middle mouse button to orbit and scroll to zoom.
 

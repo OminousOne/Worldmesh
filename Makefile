@@ -10,7 +10,7 @@ down:
 logs:
 	docker compose -f examples/medieval/docker-compose.yml logs -f
 
-# Run the same medieval example in 3D. Open http://localhost:5174
+# Run the same medieval example in 3D. Open http://localhost:5174/3d.html
 example-3d:
 	docker compose -f examples/medieval/docker-compose.3d.yml up --build
 

@@ -18,7 +18,8 @@ const origin = { x: 32, y: 32, z: 0 };
 
 function main() {
   const graphics = createScene(element('world'));
-  const gateway = new URL('/ws', location.href);
+  const socketPath = import.meta.env.MODE === 'medieval-3d' ? '/ws/medieval-3d' : '/ws';
+  const gateway = new URL(socketPath, location.href);
   gateway.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const gatewayUrl = import.meta.env.VITE_GATEWAY_URL ?? gateway.href;
   // Keep the current 3D entry point (including Vite's /3d.html).

@@ -71,7 +71,7 @@ make example   # Docker: NATS, Postgres, every server role, and the client. Open
 | [`packages/debug`](packages/debug) | `@worldmesh/debug`: the debug panel |
 | [`examples/hello`](examples/hello) | Tag: the smallest complete game, one plugin |
 | [`examples/medieval`](examples/medieval) | Swords, bows, fireballs and bots as Movement, Combat and Bots plugins: server, Pixi client, Docker |
-| [Medieval 3D](examples/medieval/client/src/three) | The same medieval game and full debug panel with a Three.js renderer. Run `make example-3d` and open [Medieval 3D](http://localhost:5174). |
+| [Medieval 3D](examples/medieval/client/src/three) | The same medieval game and full debug panel with a Three.js renderer. Run `make example-3d` and open [Medieval 3D](http://localhost:5174/3d.html). |
 | [`docs`](docs) | The documentation site |
 | [`skills`](skills) | Agent skills for building on Worldmesh |
 

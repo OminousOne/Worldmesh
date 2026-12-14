@@ -52,13 +52,19 @@ services:
       NATS_MONITOR: nats:8222
 
   client:
-    build:
-      context: ../..
-      dockerfile: examples/medieval/Dockerfile.3d
+    image: node:22-alpine
+    working_dir: /repo
+    command: sh -c "npm ci --no-audit --no-fund && npm run dev -w medieval-client -- --mode medieval-3d --host 0.0.0.0 --port 5174 --strictPort"
+    environment:
+      MEDIEVAL_GATEWAY: http://gateway:8080
     depends_on:
       - gateway
     ports:
-      - "127.0.0.1:5174:80"
+      - "127.0.0.1:5174:5174"
+    volumes:
+      - ../..:/repo
+      - node_modules:/repo/node_modules
 
 volumes:
+  node_modules:
   postgres:

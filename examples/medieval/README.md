@@ -7,9 +7,11 @@ From the repository root with Docker running:
 | Command | Play | Stop |
 | --- | --- | --- |
 | `make example` | [Isometric](http://localhost:5173) | `make down` |
-| `make example-3d` | [3D](http://localhost:5174) | `make down-3d` |
+| `make example-3d` | [3D](http://localhost:5174/3d.html) | `make down-3d` |
 
 Both stacks run their own NATS and Postgres. Bots are saved in Postgres and come back after a restart.
+
+Vite reloads the client when you edit its source. Run the launch command again after changing the Rust server. If a Traversal Yard tab is still open, navigate to the 3D link above to load the medieval client.
 
 ## Controls
 
