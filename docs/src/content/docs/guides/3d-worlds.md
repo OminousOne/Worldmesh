@@ -5,11 +5,13 @@ description: Configure a 3D world and use depth in spatial queries, actions, and
 
 Use `WorldConfig::new_3d(width, height, depth)` for a 3D world. Positions are floating-point tile coordinates on all three axes, from zero up to each dimension. Use z for altitude and map it to your renderer's up axis. Your game supplies movement, collision, camera, and rendering.
 
-## Try the character controller
+## Play the medieval example in 3D
 
-From the repository root, run `make character` with Docker running, then open [Traversal Yard](http://localhost:5174). Walk with **W A S D**, jump with **Space**, and drag the scene to orbit. Try walking up the stairs and jumping the low barrier. Choose **Open second player** to see another character move in the same yard. The **Prediction** toggle switches between local prediction and interpolated snapshots for your own character. [Example source and controls](https://github.com/OminousOne/Worldmesh/tree/main/examples/character)
+Run `make example-3d` from the repository root and open [Medieval 3D](http://localhost:5174). The 3D client uses the same town, movement and wall collisions, swords, bows, fireballs, bots, and transactions as the isometric example. Open a second player to see the same world from another tab.
 
-The example implements gravity, jumping, steps, and solid obstacles in game code on the Server Entity Group. It sends the static collision boxes in the welcome message so the browser can draw the same yard and run the same controller for prediction.
+Move with **WASD** or hold the left mouse button. Right-click to select an opponent, **Q** to switch between sword and bow, **F** to cast a fireball at the cursor, and **Escape** to clear your target. Drag with the middle mouse button to orbit and scroll to zoom.
+
+The same [debug panel](/Worldmesh/guides/debug-panel/) scales groups and cells, shows metrics and bus traces, and controls lag, loss, and prediction. The 3D scene draws group colors, cell volumes, query spheres, the view box and minimap, raw-position ghosts, and handoffs. Use **Spawn** under **Combat and bots** to get combat traffic. [Example source and local setup](https://github.com/OminousOne/Worldmesh/tree/main/examples/medieval)
 
 ## Configure your world
 

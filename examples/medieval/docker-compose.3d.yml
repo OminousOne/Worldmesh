@@ -1,0 +1,64 @@
+name: worldmesh-medieval-3d
+
+x-server: &server
+  image: worldmesh-medieval-3d-server
+  build:
+    context: ../..
+    dockerfile: examples/medieval/Dockerfile
+  environment: &server-env
+    MEDIEVAL_3D: "1"
+    NATS_URL: nats://nats:4222
+    TICK_HZ: ${TICK_HZ:-10}
+    STORE_URL: postgres://worldmesh:worldmesh@postgres:5432/medieval
+  depends_on:
+    - nats
+    - postgres
+
+services:
+  nats:
+    image: nats:latest
+    command: ["-m", "8222"]
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: worldmesh
+      POSTGRES_PASSWORD: worldmesh
+      POSTGRES_DB: medieval
+    volumes:
+      - postgres:/var/lib/postgresql/data
+
+  orchestrator:
+    <<: *server
+    command: ["orchestrator", "--groups", "2", "--spatial", "2"]
+
+  group:
+    <<: *server
+    command: ["group"]
+    deploy:
+      replicas: 2
+
+  spatial:
+    <<: *server
+    command: ["spatial"]
+    deploy:
+      replicas: 3
+
+  gateway:
+    <<: *server
+    command: ["gateway", "--listen", "0.0.0.0:8080", "--allow-debug"]
+    environment:
+      <<: *server-env
+      NATS_MONITOR: nats:8222
+
+  client:
+    build:
+      context: ../..
+      dockerfile: examples/medieval/Dockerfile.3d
+    depends_on:
+      - gateway
+    ports:
+      - "127.0.0.1:5174:80"
+
+volumes:
+  postgres:

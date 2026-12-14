@@ -49,8 +49,25 @@ pub fn map() -> Arc<map::MapData> {
 
 /// The whole game: the plugins, where players appear, and the map for every client.
 pub fn world() -> World {
+    world_with_config(config())
+}
+
+/// The same game using the volumetric spatial index and 3D snapshots.
+pub fn world_3d() -> World {
+    world_with_config(WorldConfig {
+        depth: 16,
+        view: ViewShape::Box {
+            half_w: 24.0,
+            half_h: 24.0,
+            half_d: 8.0,
+        },
+        ..config()
+    })
+}
+
+fn world_with_config(config: WorldConfig) -> World {
     let map = map();
-    let mut world = World::new(config());
+    let mut world = World::new(config);
     world
         .plugin(movement::Movement { map: map.clone() })
         .plugin(combat::Combat { map: map.clone() })

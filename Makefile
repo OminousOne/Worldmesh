@@ -1,4 +1,4 @@
-.PHONY: example down logs character character-down test parity docs docs-dev
+.PHONY: example down logs example-3d down-3d test parity docs docs-dev
 
 # Run the medieval example (bus, servers, client) in Docker. Open http://localhost:5173
 example:
@@ -10,12 +10,12 @@ down:
 logs:
 	docker compose -f examples/medieval/docker-compose.yml logs -f
 
-# Run the 3D character example. Open http://localhost:5174
-character:
-	docker compose -f examples/character/docker-compose.yml up --build
+# Run the same medieval example in 3D. Open http://localhost:5174
+example-3d:
+	docker compose -f examples/medieval/docker-compose.3d.yml up --build
 
-character-down:
-	docker compose -f examples/character/docker-compose.yml down
+down-3d:
+	docker compose -f examples/medieval/docker-compose.3d.yml down
 
 # Everything that runs without Docker: Rust tests, TypeScript tests and type checks.
 test:
@@ -27,7 +27,6 @@ test:
 # The example client's TypeScript movement against the Rust original, bit for bit.
 parity:
 	npm run parity -w medieval-client
-	npm run parity -w character-client
 
 # The documentation site (docs/): build it, or serve it while editing.
 docs:

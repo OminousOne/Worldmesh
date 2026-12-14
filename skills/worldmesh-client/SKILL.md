@@ -88,4 +88,4 @@ The gateway needs `--allow-debug` for scaling, fake lag and fake loss. Never in 
 
 For a 3D world, use the z coordinate from snapshots and `client.positionOf(id)`. Prediction rules read z from `fromServer` and return it from `position`. See [Building a 3D world](https://ominousone.github.io/Worldmesh/guides/3d-worlds/).
 
-The third-person controller in `examples/character/client` also reads vertical velocity and ground contact from the snapshot. Run `npm run parity -w character-client` to compare it with the Rust controller.
+The Three.js renderer in `examples/medieval/client/src/three` uses the same movement prediction and `DebugPanel` as the Pixi renderer. Its overlays draw cell ownership volumes, a view box, query spheres, handoffs, and raw server positions.

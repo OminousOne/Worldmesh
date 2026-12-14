@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#202c26" />
+    <title>Worldmesh · Medieval 3D</title>
+    <link rel="icon" href="data:," />
+  </head>
+  <body>
+    <main id="world" aria-label="Medieval 3D world"></main>
+    <header class="game-hud">
+      <div class="title-row"><h1>Medieval <span>3D</span></h1><a href="./" target="_blank" rel="noopener" id="second">Open second player ↗</a></div>
+      <p id="status" role="status">Connecting to the world…</p>
+      <p id="player"></p>
+    </header>
+    <div id="controls" class="game-controls">
+      <div><kbd>WASD</kbd> Move <kbd>Left drag</kbd> Walk to cursor <kbd>Middle drag</kbd> Orbit <kbd>Wheel</kbd> Zoom</div>
+      <div><kbd>Right click</kbd> Target <kbd>Q</kbd> Switch weapon <kbd>F</kbd> Fireball <kbd>Esc</kbd> Clear target</div>
+      <p id="weapon"></p>
+    </div>
+    <div class="hover-tip" id="hover-tip" hidden></div>
+    <p id="graphics-error" role="alert" hidden></p>
+    <script type="module" src="/src/three/main.ts"></script>
+  </body>
+</html>

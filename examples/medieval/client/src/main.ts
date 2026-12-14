@@ -13,12 +13,13 @@
 
 import { Application, BitmapFont, BitmapText, Container, Graphics, Rectangle, Sprite, Text, Texture, UPDATE_PRIORITY, type Renderer } from 'pixi.js';
 import { WorldmeshClient, type Assignment, type SenseDebug, type SnapshotEntity } from '@worldmesh/client';
-import { DebugPanel, type TraceNote } from '@worldmesh/debug';
+import { DebugPanel } from '@worldmesh/debug';
+import { ABILITIES, abilitySender, combatTrace, combatUI } from './combat-ui.ts';
 
 import {
   colorOf, lookOf, movementRules, nameOf,
-  type Ability, type BotMode, type Commands, type Components, type Events, type Happening, type Look, type MapData, type Move,
-  type MoveState, type Target, type Welcome,
+  type Commands, type Components, type Events, type Happening, type Look, type MapData, type Move,
+  type MoveState, type Welcome,
 } from './game.ts';
 import { sanitizeDir, setTickMs, type Grid } from './movement.ts';
 
@@ -60,13 +61,6 @@ const TILE_COLORS: Record<number, [number, number]> = {
 /** Spatial queries: neutral, so they never look like a group's colour. */
 const SENSE_COLOR = 0xc3c2b7;
 const MAX_HP = 100;
-/** Same numbers as the server's ability table (../server/src/combat.rs). The client only uses
- *  them to decide when to ask; the servers decide what happens. */
-const ABILITIES: Record<Ability, { range: number; cooldownMs: number; radius: number }> = {
-  sword: { range: 1.5, cooldownMs: 800, radius: 0 },
-  bow: { range: 12, cooldownMs: 1200, radius: 0 },
-  fireball: { range: 10, cooldownMs: 3000, radius: 2.5 },
-};
 /** Same colours as the bus view: hits from another group orange, forwarded ones yellow. */
 const HIT_CROSS = 0xd95926;
 const HIT_FORWARDED = 0xc98500;
@@ -215,7 +209,7 @@ function drawGhost(isMe: boolean): Container {
 }
 
 /** A unit as the client knows it, flattened for drawing. */
-type Unit = Look & { purse?: Components['purse']; id: number; name: string; x: number; y: number; group: number; spatial: number };
+type Unit = Look & { id: number; name: string; x: number; y: number; group: number; spatial: number };
 
 /** A unit on screen. Its positions live in the client (`samples` is the client's array). */
 type Drawn = {
@@ -281,14 +275,9 @@ async function main() {
   let myWeapon: 'sword' | 'bow' = 'bow';
   let meDead = false;
   let outOfRange = false;
-  /** When each ability may be asked for again (client-side guess; the server enforces it). */
-  const readyAt: Record<Ability, number> = { sword: 0, bow: 0, fireball: 0 };
   /** Effects waiting for (or playing at) their moment on the render clock. */
   type Fx = { at: number; ev: Happening; text?: BitmapText; note?: BitmapText };
   let effects: Fx[] = [];
-  /** Effects seen, per second, for the last 10 s: [second, within one group, across, forwarded, total delay across]. */
-  const hitBuckets: [number, number, number, number, number][] = [];
-
   // ---- Debug overlay state ----
   const spatialLabels = new Map<number, Text>();
   /** Questions asked, drawn for a moment after they're asked. */
@@ -330,23 +319,13 @@ async function main() {
 
   Object.assign(window, { __client: client }); // for automated tests and poking around in the console
 
-  const OUTCOME_SHORT = { hit: 'hit', killed: 'killed', out_of_range: 'out of range', blocked: 'blocked' };
   const panel = new DebugPanel({
     client,
     onOverlay: (overlay) => {
       if (overlay === 'groups') for (const e of units.values()) updateRing(e);
       if (overlay === 'spatial') drawSpatial();
     },
-    // For the bus view's "recent actions": who did what, and how it ended.
-    traceNote: (event): TraceNote | undefined => {
-      const ev = { k: event.name, ...(event.data as object) } as Happening;
-      if (ev.k === 'used') {
-        const aim = 'entity' in ev.target ? ` → ${unitName(ev.target.entity)}` : '';
-        return { trace: ev.trace, start: { label: `${unitName(ev.actor)} ${ev.ability}${aim}`, group: ev.group, area: !('entity' in ev.target) } };
-      }
-      const landed = ev.outcome === 'hit' || ev.outcome === 'killed';
-      return { trace: ev.trace, result: { text: ev.outcome === 'hit' ? `hit ${ev.damage}` : OUTCOME_SHORT[ev.outcome], landed } };
-    },
+    traceNote: combatTrace,
   });
   const short = (id: number) => panel.short(id);
   const groupColor = (id: number) => panel.groupColor(id);
@@ -629,117 +608,11 @@ async function main() {
     e.sprite.alpha = s.dead ? 0.35 : 1;
   };
 
-  const logEl = make('div', 'combat-log');
-  /** When each line was added; one timer fades and removes them. */
-  const logTimes = new WeakMap<Element, number>();
-  setInterval(() => {
-    const now = performance.now();
-    for (const line of [...logEl.children]) {
-      const age = now - (logTimes.get(line) ?? now);
-      if (age > 6000) line.remove();
-      else if (age > 5000) line.classList.add('fade');
-    }
-  }, 250);
-  /** Lines about other units' fights, at most a few per second (a big fight has hundreds
-   *  per second, and only 7 lines show); lines about you always go in. */
-  let othersLogged = { second: 0, count: 0 };
-  const log = (text: string, mine = true) => {
-    if (!mine) {
-      const second = Math.floor(performance.now() / 1000);
-      if (othersLogged.second !== second) othersLogged = { second, count: 0 };
-      if (++othersLogged.count > 3) return;
-    }
-    const line = document.createElement('div');
-    line.textContent = text;
-    logTimes.set(line, performance.now());
-    logEl.prepend(line);
-    while (logEl.children.length > 7) logEl.lastElementChild!.remove();
-  };
-
+  const log = combatUI(client, panel, (ev) => effects.push({ at: ev.tick * tickMs(), ev }));
   const unitName = (id: number) => units.get(id)?.state.name ?? nameOf(id, false);
-
-  const OUTCOME_TEXT = { hit: 'hit', killed: 'killed', out_of_range: 'missed (out of reach)', blocked: 'missed (a wall in the way)' };
-
-  const onGameEvent = (ev: Happening) => {
-    effects.push({ at: ev.tick * tickMs(), ev });
-    if (ev.k !== 'effect') return;
-    const cross = ev.from_group !== ev.to_group;
-    const second = Math.floor(performance.now() / 1000);
-    let bucket = hitBuckets[hitBuckets.length - 1];
-    if (!bucket || bucket[0] !== second) hitBuckets.push((bucket = [second, 0, 0, 0, 0]));
-    if (cross) {
-      bucket[2]++;
-      bucket[4] += ev.delay_ticks;
-    } else bucket[1]++;
-    if (ev.forwarded) bucket[3]++;
-    const mine = ev.actor === client.me || ev.target === client.me;
-    if (!cross && !mine) return;
-    const where = cross
-      ? ` · ${short(ev.from_group)} → ${short(ev.to_group)}${ev.forwarded ? ' (forwarded after a handoff)' : ''}`
-      : ` · within ${short(ev.to_group)}`;
-    const amount = ev.damage ? ` ${ev.damage}` : '';
-    log(`${unitName(ev.actor)} ${OUTCOME_TEXT[ev.outcome]} ${unitName(ev.target)} (${ev.ability}${amount})${where}`, mine);
-  };
-  client.on('used', (used) => onGameEvent({ k: 'used', ...used }));
-  client.on('effect', (effect) => onGameEvent({ k: 'effect', ...effect }));
-  client.on('trade_finished', ({ buyer, seller, committed }) => {
-    if (!committed) log(`${unitName(buyer)} and ${unitName(seller)} could not complete the trade.`);
-  });
-
-  // ---- Combat and bots (a section of the debug panel) ----
-  const bots = panel.addSection('Combat and bots');
-  bots.innerHTML =
-    `<div class="row"><input type="number" class="bots-count" value="20" min="1" max="200" /> bots ` +
-    `<button class="wide bots-spawn">Spawn</button><button class="wide bots-clear">Clear</button></div>` +
-    `<div class="row">New bots <select class="bots-mode" title="How the next bots you spawn behave">` +
-    `<option value="aggressive" selected>pick fights</option><option value="fight_back">only fight back</option>` +
-    `<option value="wander">just run around</option></select></div>` +
-    `<div class="row"><button class="wide bots-trade">Trade between two visible bots</button></div>` +
-    `<div class="muted combat-stats"></div>`;
-  const q = <T extends HTMLElement>(cls: string) => bots.querySelector<T>(`.${cls}`)!;
-  q('bots-spawn').addEventListener('click', (e) => {
-    const count = Math.max(1, Math.min(200, Number(q<HTMLInputElement>('bots-count').value) || 20));
-    client.sendCommand('spawn_bots', { count, mode: q<HTMLSelectElement>('bots-mode').value as BotMode });
-    (e.currentTarget as HTMLElement).blur();
-  });
-  q('bots-clear').addEventListener('click', (e) => {
-    client.sendCommand('clear_bots', null);
-    (e.currentTarget as HTMLElement).blur();
-  });
-  q('bots-trade').addEventListener('click', (e) => {
-    const [buyer, seller] = [...units.values()].filter((unit) => unit.state.purse);
-    if (buyer && seller) {
-      client.sendCommand('trade_bots', { buyer: buyer.state.id, seller: seller.state.id });
-    } else {
-      log('Two bots need to be in view to trade.');
-    }
-    (e.currentTarget as HTMLElement).blur();
-  });
-  const combatStats = q('combat-stats');
-  combatStats.style.marginTop = '4px';
-  combatStats.style.maxWidth = '230px';
-
-  const updateCombatStats = () => {
-    const now = performance.now();
-    const since = Math.floor(now / 1000) - 9;
-    while (hitBuckets.length && hitBuckets[0][0] < since) hitBuckets.shift();
-    let within = 0, across = 0, fwd = 0, delay = 0;
-    for (const [, w, c, f, d] of hitBuckets) {
-      within += w;
-      across += c;
-      fwd += f;
-      delay += d;
-    }
-    const avg = across ? delay / across : 0;
-    const text =
-      `last 10 s: ${within} hits within one group, ${across} across groups ` +
-      `(all land +${avg ? avg.toFixed(1) : '1'} tick later), ${fwd} forwarded after a handoff`;
-    if (combatStats.textContent !== text) combatStats.textContent = text;
-  };
 
   const toUnit = (s: SnapshotEntity<Components>): Unit => ({
     ...lookOf(s),
-    purse: s.view.purse,
     id: s.id,
     name: nameOf(s.id, s.kind === 'bot'),
     x: s.x,
@@ -762,11 +635,6 @@ async function main() {
       }
       e.group = s.group;
       if (e.state.hp !== unit.hp) drawHp(e.hpFill, unit.hp);
-      const purse = unit.purse;
-      const previous = e.state.purse;
-      if (purse && previous && (purse.coins !== previous.coins || purse.apples !== previous.apples)) {
-        log(`${unit.name} now has ${purse.coins} coins and ${purse.apples} apples.`);
-      }
       e.state = unit;
       updateLabel(e);
       updateRing(e);
@@ -780,7 +648,6 @@ async function main() {
     }
     const now = performance.now();
     for (const sense of msg.senses) senseMarks.push({ at: now, s: sense });
-    updateCombatStats();
     playerCount = msg.entities.length;
     updateHud();
   };
@@ -890,13 +757,7 @@ async function main() {
     });
   };
 
-  /** Ask for an ability when the client thinks it can work; the servers decide. */
-  const useAbility = (ability: Ability, target: Target) => {
-    if (meDead || performance.now() < readyAt[ability]) return false;
-    readyAt[ability] = performance.now() + ABILITIES[ability].cooldownMs + 60;
-    client.sendCommand('use', { ability, target });
-    return true;
-  };
+  const useAbility = abilitySender(client, () => meDead);
 
   /** Keep using the weapon on the target while it's in reach (as far as this client can see). */
   const autoUse = () => {

@@ -1,0 +1,46 @@
+html, body { margin: 0; height: 100%; overflow: hidden; background: #202c26; }
+body { color: #f4eee0; font: 13px/1.5 system-ui, sans-serif; color-scheme: dark; }
+[hidden] { display: none !important; }
+#world, #world > canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+#world { touch-action: none; }
+#world > canvas + canvas { pointer-events: none; }
+.game-hud, .game-controls {
+  position: fixed; left: 16px; padding: 11px 14px;
+  background: #151d19ed; border: 1px solid #afad855c; border-radius: 7px;
+}
+.game-hud { top: 14px; max-width: calc(100vw - 310px); }
+.title-row { display: flex; align-items: center; gap: 18px; }
+h1 { white-space: nowrap; font: 600 35px/1 "Barlow Condensed", system-ui, sans-serif; margin: 0; letter-spacing: 0.01em; }
+h1 span { color: #e9bc72; }
+.game-hud a { color: #e9bc72; font-size: 12px; text-underline-offset: 3px; }
+.game-hud a:hover { color: #ffe4ac; }
+.game-hud p, .game-controls p { margin: 4px 0 0; }
+#status, #player { font: 11px/1.45 ui-monospace, monospace; color: #d2d3c4; }
+.game-controls { bottom: 14px; max-width: calc(100vw - 310px); }
+.game-controls div + div { margin-top: 5px; }
+.game-controls kbd {
+  display: inline-block; padding: 1px 4px; margin-right: 2px; margin-left: 6px;
+  background: #374133; color: #fcf0cf; border: 1px solid #a3a2815c;
+  border-radius: 3px; font: 11px/1.35 ui-monospace, monospace;
+}
+.game-controls kbd:first-child { margin-left: 0; }
+#weapon { color: #e9bc72; }
+.combat-log {
+  position: fixed; left: 17px; top: 131px; max-width: min(530px, calc(100vw - 290px));
+  pointer-events: none; text-shadow: 0 1px 3px #11150b, 0 0 3px #11150b;
+}
+.combat-log div { transition: opacity 1s; }
+.combat-log div.fade { opacity: 0; }
+.hover-tip {
+  position: fixed; z-index: 5; pointer-events: none; white-space: pre-line;
+  padding: 7px 9px; border: 1px solid #a3a2815c; border-radius: 5px;
+  background: #151d19f5; font-size: 12px;
+}
+#graphics-error { position: fixed; left: 17px; top: 122px; padding: 10px; background: #151d19; }
+@media (max-width: 710px) {
+  .game-hud { left: 8px; top: 8px; padding: 6px; }
+  .title-row { display: block; }
+  h1 { font-size: 27px; }
+  .game-controls, .combat-log { left: 8px; }
+  .game-controls, .game-hud, .combat-log { max-width: max(110px, calc(100vw - 260px)); }
+}

@@ -9,12 +9,15 @@
     "parity": "for hz in 10 20 30 60; do TICK_HZ=$hz cargo run -q -p medieval --example movement_vectors > /tmp/movement_vectors.json && node --experimental-strip-types scripts/check-movement.ts /tmp/movement_vectors.json || exit 1; done"
   },
   "dependencies": {
+    "@fontsource/barlow-condensed": "^5.3.1",
     "@worldmesh/client": "^0.1.0",
     "@worldmesh/debug": "^0.1.0",
-    "pixi.js": "^8.23.0"
+    "pixi.js": "^8.23.0",
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "@types/three": "^0.187.0",
     "typescript": "^7.0.2",
     "vite": "^8.3.8"
   }
